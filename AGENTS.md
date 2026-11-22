@@ -74,6 +74,10 @@ Each rule names what catches a violation, so a rule with nothing behind it is vi
 | Do not edit UI source while a verify stand runs scenarios | none beyond the failing step and its page reload in the log |
 | Edit source files with the edit tool, never shell interpolation | none possible; type-check finds the damage afterwards |
 | Never add or log secrets | review only |
+| A release-identity packaged build comes only from a clean main checkout, an explicit variant, or explicit opt-in | `scripts/package.mjs` refuses dev-tree release builds; `scripts/package-release-identity.test.mjs` |
+| A packaged run with the dev flag uses the dev data dir, never production settings | `desktop-dev-data-dir.mjs` + `entry-dev-data-dir.test.mjs` |
+| Projects caption Add project / New folder actions exist on every entry surface from one item list | shared `useProjectCaptionMenuItems`; counts asserted in `projectCaptionSortMenu.test.tsx` |
+| Every locale dictionary carries the same message keys | `src/lib/i18n/messages.test.ts` key-parity test (non-English dictionaries take the English value until translated) |
 
 ## Correctness Invariants
 

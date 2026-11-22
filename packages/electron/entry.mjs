@@ -7,6 +7,7 @@ import { plainChromeUserAgent } from './browser-panel-security.mjs';
 import { enableMainProcessCompileCache } from './compile-cache.mjs';
 import { shouldIgnoreLoopbackConnectionLimit } from './startup-url-selection.mjs';
 import { configureOpenChamberDataDir } from './desktop-data-dir.mjs';
+import { applyDevDataDirDefault } from './desktop-dev-data-dir.mjs';
 import { assignInjectedEnv } from '@openchamber/web/server/lib/injected-env.js';
 import {
   APP_USER_MODEL_ID,
@@ -105,13 +106,11 @@ app.whenReady().then(async () => {
     else process.env.OPENCHAMBER_DATA_DIR = data.directory;
     delete process.env.OPENCHAMBER_ELECTRON_HMR_START_FILE;
   }
-  if (!app.isPackaged && !process.env.OPENCHAMBER_DATA_DIR?.trim()) {
-    const shellEnv = await startShellEnvironmentProbe();
-    if (shellEnv?.OPENCHAMBER_DATA_DIR?.trim()) {
-      process.env.OPENCHAMBER_DATA_DIR = shellEnv.OPENCHAMBER_DATA_DIR;
-    }
-    configureOpenChamberDataDir(process.env, 'openchamber-dev');
-  }
+  await applyDevDataDirDefault({
+    env: process.env,
+    isDev,
+    probeShellEnvironment: startShellEnvironmentProbe,
+  });
   return import('./main.mjs');
 }).catch((error) => {
   console.error('[electron] startup failed before the main module loaded:', error);

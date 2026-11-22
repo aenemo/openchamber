@@ -48,6 +48,8 @@ import { useSidebarPages } from '../pages/useSidebarPages';
 import { SidebarPageRow } from '../pages/SidebarPageRow';
 import { isPinnedZoneRowKey, resolveSessionSidebarStickyHeader, type SessionSidebarRow, type SessionSidebarRowModel } from '../sessionSidebarRowModel';
 import { SortableProjectItem } from './sortableItems';
+import { ProjectMoveConfirmDialog } from './ProjectMoveConfirmDialog';
+import { requestAddProjectToFolder, useProjectMoveWithConfirm } from '@/lib/projectFolders/projectFolderMove';
 import { ProjectCaptionSortMenu } from './projectCaptionSortMenu';
 import { ProjectFolderHeader } from './ProjectFolderHeader';
 import { WorktreeWorkRow } from '../works/WorktreeWorkRow';
@@ -171,7 +173,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
   const addSessionToFolder = useSessionFoldersStore((state) => state.addSessionToFolder);
   const projectFolders = useProjectsStore((state) => state.projectFolders);
   const sidebarProjects = useProjectsStore((state) => state.projects);
-  const moveProjectToFolder = useProjectsStore((state) => state.moveProjectToFolder);
+  const { moveProject: moveProjectWithConfirm, confirmation: projectMoveConfirmation } = useProjectMoveWithConfirm();
   const projectFolderIdById = React.useMemo(
     () => new Map(sidebarProjects.map((project) => [project.id, project.folderId ?? null] as const)),
     [sidebarProjects],
@@ -386,6 +388,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
     if (row.kind === 'project-header') {      const project = row.section.project;
       const label = getProjectLabel(project, view.homeDirectory);
       const sortGroup = projectSortGroupById.get(project.id) ?? PROJECTS_SORT_GROUP;
+      const currentFolderId = projectFolderIdById.get(project.id) ?? null;
       return <SortableProjectItem
         id={project.id}
         sortGroup={sortGroup}
@@ -436,8 +439,9 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
         onArchiveAll={() => void requestArchiveAll(label, row.section.groups)}
         onClose={() => actions.removeProject(project.id)}
         folderChoices={projectFolders}
-        currentFolderId={projectFolderIdById.get(project.id) ?? null}
-        onMoveToFolder={(folderId) => moveProjectToFolder(project.id, folderId)}
+        currentFolderId={currentFolderId}
+        onMoveToFolder={(folderId) => moveProjectWithConfirm(project.id, folderId)}
+        onAddProjectHere={currentFolderId ? () => requestAddProjectToFolder(projectFolders, currentFolderId) : undefined}
         showCreateButtons
       />;
     }
@@ -588,7 +592,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
     return <div className="py-1 text-start typography-micro text-muted-foreground" style={{ paddingInlineStart: rowTextInset }}>
       {row.emptyKind === 'section' ? t('sessions.sidebar.sections.empty') : t('sessions.sidebar.group.empty.noArchivedSessions')}
     </div>;
-  }, [actions, deleteFolder, files, model, moveProjectToFolder, openProjectFolder, openProjectOnBoard, pageById, projectFolderIdById, projectFolders, projectPickerOptions, projectSortGroupById, renameFolder, renderStatus, requestArchiveAll, showDeletionDialog, sortableSection, spacesPageAvailable, t, toggleFolderCollapse, view]);
+  }, [actions, deleteFolder, files, model, moveProjectWithConfirm, openProjectFolder, openProjectOnBoard, pageById, projectFolderIdById, projectFolders, projectPickerOptions, projectSortGroupById, renameFolder, renderStatus, requestArchiveAll, showDeletionDialog, sortableSection, spacesPageAvailable, t, toggleFolderCollapse, view]);
 
   const sortableIds = React.useMemo(() => {
     const projects: string[] = [];
@@ -675,7 +679,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
     if (activeData.type === 'project' && overData?.type === 'project-folder' && overData.folderId) {
       const activeId = String(active.id);
       if (!view.hasSessionSearchQuery && model.state.editingId === null) {
-        useProjectsStore.getState().moveProjectToFolder(activeId, overData.folderId);
+        moveProjectWithConfirm(activeId, overData.folderId);
       }
       return;
     }
@@ -712,7 +716,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
       sortOrder: view.projectSortOrder,
     });
     if (action?.kind === 'move-to-folder') {
-      moveProjectToFolder(activeId, action.folderId);
+      moveProjectWithConfirm(activeId, action.folderId);
       return;
     }
     if (action?.kind === 'reorder') actions.reorderProjects(action.from, action.to);
@@ -755,6 +759,14 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
       setFolderDeleteConfirm(null);
     }} />
     {archiveAllConfirm.dialog}
+    <ProjectMoveConfirmDialog
+      plan={projectMoveConfirmation.plan}
+      open={projectMoveConfirmation.plan !== null}
+      busy={projectMoveConfirmation.busy}
+      error={projectMoveConfirmation.error}
+      onConfirm={projectMoveConfirmation.onConfirm}
+      onCancel={projectMoveConfirmation.onCancel}
+    />
   </div>;
 }
 

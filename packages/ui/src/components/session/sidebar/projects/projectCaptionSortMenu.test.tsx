@@ -67,13 +67,13 @@ const renderCaptionMenu = async (options: { caption?: string; mobileVariant?: bo
   return { openMenu, menuItems, toggleButton, toggled: () => toggled, persistCalls, cleanup };
 };
 
-test('right-clicking the projects caption lists the six sort orders plus new folder and keeps left-click toggle', async () => {
+test('right-clicking the projects caption lists the six sort orders plus add project and new folder and keeps left-click toggle', async () => {
   const menu = await renderCaptionMenu();
   try {
     await act(async () => { menu.toggleButton()?.click(); });
     expect(menu.toggled()).toBe(1);
     await menu.openMenu();
-    expect(menu.menuItems().length).toBe(7);
+    expect(menu.menuItems().length).toBe(8);
   } finally {
     await menu.cleanup();
   }
@@ -106,7 +106,7 @@ test('the caption menu checks the active sort order', async () => {
   }
 });
 
-test('the caption menu creates a root project folder from its new folder item', async () => {
+test('the caption menu creates a root project folder through its new folder dialog', async () => {
   const menu = await renderCaptionMenu();
   try {
     const { useProjectsStore } = await import('@/stores/useProjectsStore');
@@ -116,9 +116,24 @@ test('the caption menu creates a root project folder from its new folder item', 
       await menu.openMenu();
       const items = menu.menuItems();
       await act(async () => { items[items.length - 1]?.click(); });
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog).not.toBe(null);
+      // SAFETY: the folder dialog renders text inputs for the folder name and directory, which this query collects.
+      const inputs = Array.from(dialog?.querySelectorAll('input') ?? []) as HTMLInputElement[];
+      expect(inputs.length).toBe(2);
+      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+      await act(async () => {
+        nativeSetter?.call(inputs[0], 'Client A');
+        inputs[0]?.dispatchEvent(new Event('input', { bubbles: true }));
+        nativeSetter?.call(inputs[1], '~/projects/client-a');
+        inputs[1]?.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        dialog?.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
       const folders = useProjectsStore.getState().projectFolders;
       expect(folders.length).toBe(1);
-      expect(folders[0]?.name).toBe('New folder');
+      expect(folders[0]?.name).toBe('Client A');
       expect(folders[0]?.parentId).toBe(null);
     } finally {
       useProjectsStore.setState(previous, true);
@@ -192,7 +207,7 @@ test('right-clicking the section-wrapped projects caption opens the menu and sho
     await act(async () => {
       caption?.dispatchEvent(new Event('contextmenu', { bubbles: true, cancelable: true }));
     });
-    expect(Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).length).toBe(7);
+    expect(Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]')).length).toBe(8);
   } finally {
     await act(async () => root.unmount());
     container.remove();

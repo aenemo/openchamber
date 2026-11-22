@@ -26,6 +26,8 @@ import { Icon } from '@/components/icon/Icon';
 import type { ProjectFolder } from '@/lib/projectFolders/tree';
 import { buildProjectFolderTree, flattenProjectFolderTree } from '@/lib/projectFolders/tree';
 import { useProjectsStore } from '@/stores/useProjectsStore';
+import { useProjectMoveWithConfirm } from '@/lib/projectFolders/projectFolderMove';
+import { ProjectMoveConfirmDialog } from '@/components/session/sidebar/projects/ProjectMoveConfirmDialog';
 import type { useProjectIdentityForm } from './useProjectIdentityForm';
 import type { ProjectSetupState } from './useProjectSetup';
 import { ProjectSetupUnavailable } from './ProjectSettingsBits';
@@ -130,37 +132,49 @@ const SidebarSection: React.FC<{ projectRef: ProjectRef }> = ({ projectRef }) =>
   const folderId = useProjectsStore((state) => (
     state.projects.find((project) => project.id === projectRef.id)?.folderId ?? null
   ));
-  const moveProjectToFolder = useProjectsStore((state) => state.moveProjectToFolder);
+  const { moveProject, confirmation: projectMoveConfirmation } = useProjectMoveWithConfirm();
   const targets = React.useMemo(() => flatProjectFolders(folders), [folders]);
   if (isVSCodeRuntime() || folders.length === 0) return null;
 
   return (
-    <SettingsSection title={t('settings.projects.page.section.sidebar')}>
-      <SettingsFieldRow settingsItem="projects.folder" label={t('settings.projects.page.field.projectFolder')}>
-        <Select
-          value={folderId ?? NO_FOLDER_VALUE}
-          onValueChange={(value) => moveProjectToFolder(projectRef.id, value === NO_FOLDER_VALUE ? null : value)}
-        >
-          <SelectTrigger className={SETTINGS_SELECT_ROW_TRIGGER_CLASS} aria-label={t('settings.projects.page.field.projectFolder')}>
-            <SelectValue>
-              {(value: string | undefined) => (
-                value && value !== NO_FOLDER_VALUE
-                  ? folders.find((folder) => folder.id === value)?.name ?? value
-                  : t('settings.projects.page.option.noFolder')
-              )}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={NO_FOLDER_VALUE}>{t('settings.projects.page.option.noFolder')}</SelectItem>
-            {targets.map((node) => (
-              <SelectItem key={node.folder.id} value={node.folder.id}>
-                {'\u00a0\u00a0'.repeat(Math.min(node.depth, 8))}{node.folder.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </SettingsFieldRow>
-    </SettingsSection>
+    <>
+      <SettingsSection title={t('settings.projects.page.section.sidebar')}>
+        <SettingsFieldRow settingsItem="projects.folder" label={t('settings.projects.page.field.projectFolder')}>
+          <Select
+            value={folderId ?? NO_FOLDER_VALUE}
+            onValueChange={(value) => moveProject(projectRef.id, value === NO_FOLDER_VALUE ? null : value)}
+          >
+            <SelectTrigger className={SETTINGS_SELECT_ROW_TRIGGER_CLASS} aria-label={t('settings.projects.page.field.projectFolder')}>
+              <SelectValue>
+                {(value: string | undefined) => (
+                  value && value !== NO_FOLDER_VALUE
+                    ? folders.find((folder) => folder.id === value)?.name ?? value
+                    : t('settings.projects.page.option.noFolder')
+                )}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={NO_FOLDER_VALUE}>{t('settings.projects.page.option.noFolder')}</SelectItem>
+              {targets.map((node) => (
+                <SelectItem key={node.folder.id} value={node.folder.id}>
+                  {'\u00a0\u00a0'.repeat(Math.min(node.depth, 8))}{node.folder.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </SettingsFieldRow>
+      </SettingsSection>
+      {projectMoveConfirmation.plan ? (
+        <ProjectMoveConfirmDialog
+          plan={projectMoveConfirmation.plan}
+          open
+          busy={projectMoveConfirmation.busy}
+          error={projectMoveConfirmation.error}
+          onConfirm={projectMoveConfirmation.onConfirm}
+          onCancel={projectMoveConfirmation.onCancel}
+        />
+      ) : null}
+    </>
   );
 };
 

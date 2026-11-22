@@ -68,6 +68,40 @@ describe('parseProjectFolders', () => {
     ]);
   });
 
+  test('keeps a normalized on-disk directory and drops blanks', () => {
+    const parsed = parseProjectFolders([
+      { id: 'clients', name: 'Clients', directory: ' C:\\Repos\\Clients\\ ' },
+      { id: 'infra', name: 'Infra', parentId: 'clients', directory: '/repos/infra//' },
+      { id: 'root', name: 'Root', directory: '/' },
+      { id: 'drive', name: 'Drive', directory: 'D:\\' },
+      { id: 'unc', name: 'UNC', directory: '\\\\server\\share\\' },
+      { id: 'blank', name: 'Blank', directory: '   ' },
+      { id: 'nulled', name: 'Nulled', directory: null },
+      { id: 'missing', name: 'Missing' },
+      { id: 'wrong', name: 'Wrong', directory: 42 },
+    ], {});
+
+    expect(parsed?.map((folder) => [folder.id, folder.directory ?? null])).toEqual([
+      ['clients', 'C:/Repos/Clients'],
+      ['infra', '/repos/infra'],
+      ['root', '/'],
+      ['drive', 'D:/'],
+      ['unc', '//server/share'],
+      ['blank', null],
+      ['nulled', null],
+      ['missing', null],
+      ['wrong', null],
+    ]);
+  });
+
+  test('caps a long directory at 1000 characters', () => {
+    const parsed = parseProjectFolders([
+      { id: 'long', name: 'Long', directory: `/${'a'.repeat(1200)}` },
+    ], {});
+
+    expect(parsed?.[0]?.directory).toBe(`/${'a'.repeat(999)}`);
+  });
+
   test('lifts orphan folders to the root and breaks parent cycles', () => {
     const parsed = parseProjectFolders([
       { id: 'orphan', name: 'Orphan', parentId: 'gone' },

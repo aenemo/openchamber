@@ -54,6 +54,16 @@ export const initialBrowseQuery = (
   return latest ? parentBrowseQuery(latest.path, homeDirectory) : '~/';
 };
 
+export const initialBrowseQueryForFolder = (
+  projects: ReadonlyArray<ProjectPlace>,
+  homeDirectory: string,
+  initialDirectory?: string | null,
+): string => {
+  const normalized = initialDirectory?.trim().replace(/\\/g, '/') ?? '';
+  if (!normalized) return initialBrowseQuery(projects, homeDirectory);
+  return withTrailingSeparator(trimTrailingSeparators(normalized));
+};
+
 const PROJECT_PLACES = 3;
 
 export const projectBrowsePlaces = (

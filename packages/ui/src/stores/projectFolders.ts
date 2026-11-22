@@ -25,7 +25,7 @@ export type ProjectTreeSnapshot = {
 type FolderSliceState = Pick<ProjectsStore, 'projects' | 'activeProjectId' | 'projectFolders' | 'manualProjectOrder'>;
 
 export interface ProjectFolderSlice {
-  addProjectFolder: (name: string, parentId?: string | null) => ProjectFolder | null;
+  addProjectFolder: (name: string, parentId?: string | null, directory?: string | null) => ProjectFolder | null;
   renameProjectFolder: (id: string, name: string) => boolean;
   moveProjectFolder: (id: string, parentId: string | null, toIndex?: number) => boolean;
   deleteProjectFolder: (id: string, mode: 'move' | 'close', targetFolderId?: string | null) => { moved: number; closed: number };
@@ -176,7 +176,7 @@ export const createProjectFolderSlice = (
   get: StoreApi<ProjectsStore>['getState'],
   helpers: FolderSliceHelpers,
 ) => ({
-  addProjectFolder: (name: string, parentId?: string | null) => {
+  addProjectFolder: (name: string, parentId?: string | null, directory?: string | null) => {
     if (helpers.isVSCode) {
       return null;
     }
@@ -189,11 +189,13 @@ export const createProjectFolderSlice = (
     if (targetParent && !projectFolders.some((folder) => folder.id === targetParent)) {
       return null;
     }
+    const folderDirectory = targetParent ? null : normalizePath(directory);
     const now = Date.now();
     const folder: ProjectFolder = {
       id: createProjectFolderId(),
       name: trimmed,
       parentId: targetParent,
+      directory: folderDirectory,
       createdAt: now,
       updatedAt: now,
     };

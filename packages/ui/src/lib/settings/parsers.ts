@@ -389,10 +389,27 @@ export const parseProjects = fromSchema(
   }).refine((projects) => projects.length > 0),
 );
 
+const PROJECT_FOLDER_DIRECTORY_MAX_LENGTH = 1000;
+
+const isFilesystemRoot = (value: string): boolean => value === '/' || /^[a-zA-Z]:\/$/.test(value);
+
+const normalizeProjectFolderDirectory = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  let directory = value.trim().replace(/\\/g, '/');
+  if (!directory) return null;
+  const uncPrefix = directory.startsWith('//');
+  directory = directory.replace(/\/{2,}/g, '/');
+  if (uncPrefix) directory = `/${directory}`;
+  const rooted = isFilesystemRoot(directory);
+  directory = directory.slice(0, PROJECT_FOLDER_DIRECTORY_MAX_LENGTH);
+  return (rooted ? directory : directory.replace(/\/+$/, '')) || null;
+};
+
 const projectFolderSchema = z.object({
   id: nonEmptyTrimmed,
   name: trimmed.transform((value) => value.slice(0, 80)).pipe(z.string().min(1)),
   parentId: z.union([nonEmptyTrimmed, z.null()]).optional().catch(undefined),
+  directory: z.union([z.string(), z.null()]).optional().catch(undefined),
   createdAt: nonNegativeFinite.transform(Math.round).optional().catch(undefined),
   updatedAt: nonNegativeFinite.transform(Math.round).optional().catch(undefined),
 });
@@ -405,13 +422,16 @@ export const parseProjectFolders = fromSchema(
       const parsed = projectFolderSchema.safeParse(entry);
       if (!parsed.success || seenIds.has(parsed.data.id)) continue;
       seenIds.add(parsed.data.id);
-      folders.push({
+      const folder: ProjectFolder = {
         id: parsed.data.id,
         name: parsed.data.name,
         parentId: parsed.data.parentId ?? null,
         createdAt: parsed.data.createdAt ?? 0,
         updatedAt: parsed.data.updatedAt ?? 0,
-      });
+      };
+      const directory = normalizeProjectFolderDirectory(parsed.data.directory);
+      if (directory) folder.directory = directory;
+      folders.push(folder);
     }
     const byId = new Map(folders.map((folder) => [folder.id, folder]));
     for (const folder of folders) {

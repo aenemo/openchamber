@@ -34,7 +34,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
 import { useProjectsStore } from '@/stores/useProjectsStore';
-import { getBrowseParentPath, initialBrowseQuery, isRootedBrowseQuery, joinBrowsePath, projectBrowsePlaces, resolveBrowseQuery, trimTrailingSeparators } from './directoryExplorerStart';
+import { getBrowseParentPath, initialBrowseQueryForFolder, isRootedBrowseQuery, joinBrowsePath, projectBrowsePlaces, resolveBrowseQuery, trimTrailingSeparators } from './directoryExplorerStart';
 import { getDirectoryPickerLabelKey } from './directoryExplorerLabels';
 import { useOpenCodeProjects } from './project-import/useOpenCodeProjects';
 import { formatShortcutForDisplay } from '@/lib/shortcuts';
@@ -54,6 +54,7 @@ import { Icon } from "@/components/icon/Icon";
 import type { IconName } from "@/components/icon/icons";
 import { opencodeClient } from '@/lib/opencode/client';
 import { useI18n } from '@/lib/i18n';
+import { useDirectoryExplorerFolderTarget } from '@/hooks/useDirectoryExplorerFolderTarget';
 import {
   isFilesystemError,
   type FilesystemErrorReason,
@@ -185,8 +186,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const instanceSshHosts = React.useMemo(() => instanceSshHostsFrom(sourceControlIdentities), [sourceControlIdentities]);
   const homeDirectory = useDirectoryStore((s) => s.homeDirectory);
   const projects = useProjectsStore((s) => s.projects);
-  const addProject = useProjectsStore((s) => s.addProject);
-  const addProjects = useProjectsStore((s) => s.addProjects);
+  const { addProject, addProjects, initialDirectory } = useDirectoryExplorerFolderTarget(open);
   const [selectedPaths, setSelectedPaths] = React.useState<string[]>([]);
   const setSessionSwitcherOpen = useUIStore((s) => s.setSessionSwitcherOpen);
   const openNewSessionDraft = useSessionUIStore((s) => s.openNewSessionDraft);
@@ -266,7 +266,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       if (cancelled) return;
       const home = resolved || homeDirectory || '';
       setDialogHomeDirectory(home);
-      const start = initialBrowseQuery(useProjectsStore.getState().projects, home);
+      const start = initialBrowseQueryForFolder(useProjectsStore.getState().projects, home, initialDirectory);
       setQuery((current) => (current === '~/' ? start : current));
     };
     void resolveHome();
@@ -274,7 +274,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       cancelled = true;
       cloneController.current?.abort();
     };
-  }, [homeDirectory, open, runtimeKey]);
+  }, [homeDirectory, initialDirectory, open, runtimeKey]);
 
   React.useEffect(() => {
     if (open && isCloneMode) void refreshAccounts(sourceControl);

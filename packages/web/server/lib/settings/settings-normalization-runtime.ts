@@ -9,6 +9,28 @@ const hasFields = (value: unknown): value is Record<string, unknown> => Boolean(
 const isFiniteNumber = (value: unknown): value is number => Number.isFinite(value);
 const isNumber = (value: unknown): value is number => typeof value === 'number';
 
+const PROJECT_FOLDER_DIRECTORY_MAX_LENGTH = 1000;
+
+const isFilesystemRoot = (value: string): boolean => value === '/' || /^[a-zA-Z]:\/$/.test(value);
+
+const normalizeProjectFolderDirectory = (value: SettingsDocument[string]): string | null => {
+  if (!isString(value)) {
+    return null;
+  }
+  let directory = value.trim().replace(/\\/g, '/');
+  if (!directory) {
+    return null;
+  }
+  const uncPrefix = directory.startsWith('//');
+  directory = directory.replace(/\/{2,}/g, '/');
+  if (uncPrefix) {
+    directory = `/${directory}`;
+  }
+  const rooted = isFilesystemRoot(directory);
+  directory = directory.slice(0, PROJECT_FOLDER_DIRECTORY_MAX_LENGTH);
+  return (rooted ? directory : directory.replace(/\/+$/, '')) || null;
+};
+
 export interface SettingsNormalizationDependencies {
   os: Pick<typeof osModule, 'homedir'>;
   path: Pick<typeof pathModule, 'join' | 'resolve' | 'posix'>;
@@ -45,6 +67,7 @@ export interface SettingsProjectFolder {
   id: string;
   name: string;
   parentId: string | null;
+  directory: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -347,6 +370,7 @@ export const createSettingsNormalizationRuntime = (dependencies: SettingsNormali
         id,
         name,
         parentId: asNonEmptyString(entry.parentId),
+        directory: normalizeProjectFolderDirectory(entry.directory),
         createdAt: isFiniteNumber(entry.createdAt) && entry.createdAt >= 0 ? Math.round(entry.createdAt) : 0,
         updatedAt: isFiniteNumber(entry.updatedAt) && entry.updatedAt >= 0 ? Math.round(entry.updatedAt) : 0,
       });

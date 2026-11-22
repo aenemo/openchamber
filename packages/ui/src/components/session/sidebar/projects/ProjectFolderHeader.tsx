@@ -35,6 +35,7 @@ import {
 } from '@/lib/projectFolders/tree';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
+import { requestAddProjectToFolder } from '@/lib/projectFolders/projectFolderMove';
 
 type ProjectFolderHeaderProps = {
   folder: ProjectFolder;
@@ -227,6 +228,10 @@ export const ProjectFolderHeader: React.FC<ProjectFolderHeaderProps> = ({
 
   const menuItems = (Item: React.ElementType, Separator: React.ElementType) => (
     <>
+      <Item onClick={() => requestAddProjectToFolder(useProjectsStore.getState().projectFolders, folder.id)}>
+        <Icon name="folder-add" className="me-1.5 h-4 w-4" />
+        {t('sessions.sidebar.folders.addProjectHere')}
+      </Item>
       <Item onClick={() => addProjectFolder(t('sessions.sidebar.folder.newFolderName'), folder.id)}>
         <Icon name="folder-add" className="me-1.5 h-4 w-4" />
         {t('sessions.sidebar.projectFolders.newSubfolder')}

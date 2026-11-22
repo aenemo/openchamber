@@ -19,6 +19,7 @@ import {
   resolveIncomingProjectFolders,
   type ProjectFolderSlice,
 } from './projectFolders';
+import { assignProjectFolderId, resolveProjectFolderId } from './projectFolderAssignment';
 import { useDirectoryStore } from './useDirectoryStore';
 import { streamDebugEnabled } from '@/stores/utils/streamDebug';
 import { COLOR_PRESETS } from '@/lib/colorPresets';
@@ -65,9 +66,9 @@ export interface ProjectsStore extends ProjectFolderSlice {
   manualProjectOrder: string[];
   projectFolders: ProjectFolder[];
 
-  addProject: (path: string, options?: { label?: string; id?: string }) => Promise<ProjectEntry | null>;
+  addProject: (path: string, options?: { label?: string; id?: string; folderId?: string | null }) => Promise<ProjectEntry | null>;
   adoptSessionProject: (sessionId: string, directory: string, isCurrent: (directory: string) => boolean) => Promise<string | null>;
-  addProjects: (paths: string[]) => Promise<ProjectEntry[]>;
+  addProjects: (paths: string[], options?: { folderId?: string | null }) => Promise<ProjectEntry[]>;
   removeProject: (id: string) => void;
   setActiveProject: (id: string) => void;
   setActiveProjectIdOnly: (id: string) => void;
@@ -332,8 +333,7 @@ const sanitizeProjects = (value: unknown): ProjectEntry[] => {
     if (typeof candidate.sidebarCollapsed === 'boolean') {
       project.sidebarCollapsed = candidate.sidebarCollapsed;
     }
-    const folderId = parseNonEmptyTrimmedString(candidate.folderId, {});
-    if (folderId) project.folderId = folderId;
+    assignProjectFolderId(project, parseNonEmptyTrimmedString(candidate.folderId, {}));
     result.push(project);
   }
 
@@ -399,7 +399,6 @@ const cacheProjects = (projects: ProjectEntry[], activeProjectId: string | null)
   cacheActiveProjectId(activeProjectId);
 };
 
-
 const persistManualProjectOrder = (manualOrder: string[]) => {
   try {
     safeStorage.setItem(getProjectsStorageKey() + ':manualOrder', JSON.stringify(manualOrder));
@@ -415,7 +414,6 @@ const discoverIconsOnceSaved = async (get: () => ProjectsStore, entries: Project
     await get().discoverProjectIcon(entry.id);
   }
 };
-
 
 const initialProjects = readPersistedProjects();
 const normalizeVSCodeWorkspaceFolders = (folders: VSCodeWorkspaceFolderConfig[]): VSCodeWorkspaceFolderConfig[] => {
@@ -646,7 +644,7 @@ export const useProjectsStore = create<ProjectsStore>()(
       return confirmed;
     },
 
-    addProject: async (path: string, options?: { label?: string; id?: string }) => {
+    addProject: async (path: string, options?: { label?: string; id?: string; folderId?: string | null }) => {
       if (isVSCodeProjectsRuntime) {
         const validation = get().validateProjectPath(path);
         if (!validation.ok || !validation.normalizedPath) {
@@ -686,7 +684,8 @@ export const useProjectsStore = create<ProjectsStore>()(
       const requestedLabel = options?.label?.trim();
       const label = requestedLabel || deriveProjectLabel(normalizedPath);
       const id = createProjectIdFromPath(normalizedPath);
-      const entry: ProjectEntry = {
+      const folderId = resolveProjectFolderId(options?.folderId, get().projectFolders);
+      const entry: ProjectEntry = assignProjectFolderId({
         id,
         path: normalizedPath,
         label,
@@ -694,7 +693,7 @@ export const useProjectsStore = create<ProjectsStore>()(
         color: pickAutoColor(get().projects),
         addedAt: now,
         lastOpenedAt: now,
-      };
+      }, folderId);
 
       const nextProjects = [...get().projects, entry];
       set({ projects: nextProjects });
@@ -708,7 +707,7 @@ export const useProjectsStore = create<ProjectsStore>()(
       return entry;
     },
 
-    addProjects: async (paths: string[]) => {
+    addProjects: async (paths: string[], options?: { folderId?: string | null }) => {
       if (isVSCodeProjectsRuntime) {
         const added: ProjectEntry[] = [];
         const seen = new Set<string>();
@@ -727,6 +726,7 @@ export const useProjectsStore = create<ProjectsStore>()(
       const now = Date.now();
       const entries: ProjectEntry[] = [];
       const seenPaths = new Set<string>();
+      const folderId = resolveProjectFolderId(options?.folderId, current.projectFolders);
 
       for (const rawPath of paths) {
         const validation = get().validateProjectPath(rawPath);
@@ -738,7 +738,7 @@ export const useProjectsStore = create<ProjectsStore>()(
           continue;
         }
         seenPaths.add(normalizedPath);
-        entries.push({
+        entries.push(assignProjectFolderId({
           id: createProjectIdFromPath(normalizedPath),
           path: normalizedPath,
           label: deriveProjectLabel(normalizedPath),
@@ -746,7 +746,7 @@ export const useProjectsStore = create<ProjectsStore>()(
           color: pickAutoColor([...current.projects, ...entries]),
           addedAt: now,
           lastOpenedAt: now,
-        });
+        }, folderId));
       }
 
       if (entries.length === 0) {

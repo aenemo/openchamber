@@ -199,9 +199,40 @@ describe('settings normalization runtime - symlink resolution', () => {
       ]);
 
       expect(result).toEqual([
-        { id: 'clients', name: 'Clients', parentId: null, createdAt: 10, updatedAt: 12 },
-        { id: 'infra', name: 'Infra', parentId: 'clients', createdAt: 0, updatedAt: 0 },
-        { id: 'long', name: 'x'.repeat(80), parentId: null, createdAt: 0, updatedAt: 0 },
+        { id: 'clients', name: 'Clients', parentId: null, directory: null, createdAt: 10, updatedAt: 12 },
+        { id: 'infra', name: 'Infra', parentId: 'clients', directory: null, createdAt: 0, updatedAt: 0 },
+        { id: 'long', name: 'x'.repeat(80), parentId: null, directory: null, createdAt: 0, updatedAt: 0 },
+      ]);
+      expect(runtime.sanitizeProjectFolders(JSON.parse(JSON.stringify(result)))).toEqual(result);
+    });
+
+    it('keeps a normalized on-disk directory and always sets the key', () => {
+      const runtime = createTestRuntime();
+
+      const result = runtime.sanitizeProjectFolders([
+        { id: 'clients', name: 'Clients', directory: ' C:\\Repos\\Clients\\ ' },
+        { id: 'infra', name: 'Infra', parentId: 'clients', directory: '/repos/infra//' },
+        { id: 'root', name: 'Root', directory: '/' },
+        { id: 'drive', name: 'Drive', directory: 'D:\\' },
+        { id: 'unc', name: 'UNC', directory: '\\\\server\\share\\' },
+        { id: 'blank', name: 'Blank', directory: '   ' },
+        { id: 'nulled', name: 'Nulled', directory: null },
+        { id: 'missing', name: 'Missing' },
+        { id: 'wrong', name: 'Wrong', directory: 42 },
+        { id: 'long', name: 'Long', directory: `/${'a'.repeat(1200)}` },
+      ]);
+
+      expect(result.map((folder) => [folder.id, folder.directory])).toEqual([
+        ['clients', 'C:/Repos/Clients'],
+        ['infra', '/repos/infra'],
+        ['root', '/'],
+        ['drive', 'D:/'],
+        ['unc', '//server/share'],
+        ['blank', null],
+        ['nulled', null],
+        ['missing', null],
+        ['wrong', null],
+        ['long', `/${'a'.repeat(999)}`],
       ]);
       expect(runtime.sanitizeProjectFolders(JSON.parse(JSON.stringify(result)))).toEqual(result);
     });

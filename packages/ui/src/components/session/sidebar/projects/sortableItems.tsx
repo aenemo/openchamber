@@ -147,6 +147,7 @@ interface SortableProjectItemProps extends ProjectIdentityProps {
   folderChoices?: readonly ProjectFolder[];
   currentFolderId?: string | null;
   onMoveToFolder?: (folderId: string | null) => void;
+  onAddProjectHere?: () => void;
   children?: React.ReactNode;
   showCreateButtons?: boolean;
   hideHeader?: boolean;
@@ -187,6 +188,7 @@ export const SortableProjectItem: React.FC<SortableProjectItemProps> = ({
   folderChoices,
   currentFolderId,
   onMoveToFolder,
+  onAddProjectHere,
   children,
   showCreateButtons = true,
   hideHeader = false,
@@ -323,6 +325,12 @@ export const SortableProjectItem: React.FC<SortableProjectItemProps> = ({
         </Item>
       )}
       {sub ? renderFolderMoveSubmenu(Item, sub.Sub, sub.SubTrigger, sub.SubContent) : null}
+      {onAddProjectHere ? (
+        <Item onClick={onAddProjectHere}>
+          <Icon name="folder-add" className="me-1.5 h-4 w-4" />
+          {t('sessions.sidebar.folders.addProjectHere')}
+        </Item>
+      ) : null}
       <Item onClick={onRenameStart}>
         <Icon name="pencil-ai" className="me-1.5 h-4 w-4" />
         {t('sessions.sidebar.project.actions.edit')}

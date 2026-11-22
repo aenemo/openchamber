@@ -30,6 +30,15 @@ describe('buildProjectFolderTree', () => {
     expect(tree[0]?.depth).toBe(0);
   });
 
+  test('keeps the on-disk directory while cleaning parent links', () => {
+    const withDirectory: ProjectFolder = { ...folder('a'), directory: 'C:/Repos/App' };
+    const orphan: ProjectFolder = { ...folder('orphan', 'gone'), directory: null };
+
+    const tree = buildProjectFolderTree([withDirectory, orphan], new Set());
+
+    expect(tree.map((node) => node.folder.directory)).toEqual(['C:/Repos/App', null]);
+  });
+
   test('breaks parent cycles instead of recursing forever', () => {
     const tree = buildProjectFolderTree([
       folder('a', 'b'), folder('b', 'a'), folder('self', 'self'),

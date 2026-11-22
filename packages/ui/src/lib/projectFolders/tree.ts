@@ -2,6 +2,7 @@ export interface ProjectFolder {
   id: string;
   name: string;
   parentId: string | null;
+  directory?: string | null;
   createdAt: number;
   updatedAt: number;
 }

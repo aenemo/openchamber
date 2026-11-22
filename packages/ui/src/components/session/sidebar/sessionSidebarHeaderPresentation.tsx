@@ -7,29 +7,63 @@ import type { SessionSidebarActivityKey } from './sessionSidebarRowModel';
 import { ACTIVITY_TITLE_KEY, isBuiltinActivityKey } from './sessionSidebarActivityLabels';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { useUIStore } from '@/stores/useUIStore';
+import { TopLevelFolderCreateDialog } from './projects/TopLevelFolderCreateDialog';
+import { ProjectCaptionMenuItemContent } from './projects/projectCaptionMenuItems';
+import { hasProjectCaptionNewFolderItem, useProjectCaptionMenuItems } from './projects/projectCaptionMenuItemsModel';
 
-const AddProjectButton: React.FC = () => {
+const stopPropagation = (event: React.SyntheticEvent) => { event.stopPropagation(); };
+
+const AddProjectButton: React.FC<{ allowFolderCreate?: boolean }> = ({ allowFolderCreate = false }) => {
   const { t } = useI18n();
   const shortcutOverrides = useUIStore((state) => state.shortcutOverrides);
+  const [createFolderOpen, setCreateFolderOpen] = React.useState(false);
+  const openFolderDialog = React.useCallback(() => { setCreateFolderOpen(true); }, []);
+  const menuItems = useProjectCaptionMenuItems({
+    onAddProject: () => sessionEvents.requestDirectoryDialog(),
+    onNewFolder: allowFolderCreate ? openFolderDialog : undefined,
+  });
+  const showFolderCreate = hasProjectCaptionNewFolderItem(menuItems);
   const label = t('sessions.sidebar.header.actions.addProject');
-  return <Tooltip>
-    <TooltipTrigger asChild>
-      <button
-        type="button"
-        onClick={(event) => { event.stopPropagation(); sessionEvents.requestDirectoryDialog(); }}
-        className="absolute inset-e-0.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
-        aria-label={label}
-      >
-        <Icon name="add" className="h-4 w-4" />
-      </button>
-    </TooltipTrigger>
-    <TooltipContent side="top">
-      <TooltipLabelWithShortcut label={label} shortcut={formatShortcutForDisplay(getEffectiveShortcutCombo('add_project', shortcutOverrides), '')} />
-    </TooltipContent>
-  </Tooltip>;
+  return <>
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              onPointerDown={stopPropagation}
+              onMouseDown={stopPropagation}
+              onClick={stopPropagation}
+              className="absolute inset-e-0.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              aria-label={label}
+            >
+              <Icon name="add" className="h-4 w-4" />
+            </button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top">
+          <TooltipLabelWithShortcut label={label} shortcut={formatShortcutForDisplay(getEffectiveShortcutCombo('add_project', shortcutOverrides), '')} />
+        </TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent align="end" side="bottom" className="min-w-[200px]">
+        {menuItems.map((item) => (
+          <React.Fragment key={item.key}>
+            {item.separatorBefore ? <DropdownMenuSeparator /> : null}
+            <DropdownMenuItem onClick={item.onSelect}>
+              <ProjectCaptionMenuItemContent item={item} />
+            </DropdownMenuItem>
+          </React.Fragment>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+    {showFolderCreate ? (
+      <TopLevelFolderCreateDialog open={createFolderOpen} onOpenChange={setCreateFolderOpen} />
+    ) : null}
+  </>;
 };
 
 const PreviewMark: React.FC = () => {
@@ -117,6 +151,6 @@ export const SessionSidebarCaption: React.FC<{
       />
       {sortLabel ? <span className="min-w-0 truncate typography-micro text-muted-foreground">{sortLabel}</span> : null}
     </button>
-    {addsProjects ? <AddProjectButton /> : null}
+    {addsProjects ? <AddProjectButton allowFolderCreate /> : null}
   </div>;
 };
