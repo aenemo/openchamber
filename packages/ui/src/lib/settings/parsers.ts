@@ -410,6 +410,7 @@ const projectFolderSchema = z.object({
   name: trimmed.transform((value) => value.slice(0, 80)).pipe(z.string().min(1)),
   parentId: z.union([nonEmptyTrimmed, z.null()]).optional().catch(undefined),
   directory: z.union([z.string(), z.null()]).optional().catch(undefined),
+  color: z.union([nonEmptyTrimmed, z.null()]).optional().catch(undefined),
   createdAt: nonNegativeFinite.transform(Math.round).optional().catch(undefined),
   updatedAt: nonNegativeFinite.transform(Math.round).optional().catch(undefined),
 });
@@ -431,6 +432,9 @@ export const parseProjectFolders = fromSchema(
       };
       const directory = normalizeProjectFolderDirectory(parsed.data.directory);
       if (directory) folder.directory = directory;
+      if (typeof parsed.data.color === 'string') {
+        folder.color = parsed.data.color;
+      }
       folders.push(folder);
     }
     const byId = new Map(folders.map((folder) => [folder.id, folder]));

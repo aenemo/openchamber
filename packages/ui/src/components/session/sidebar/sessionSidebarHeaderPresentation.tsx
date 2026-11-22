@@ -7,13 +7,21 @@ import type { SessionSidebarActivityKey } from './sessionSidebarRowModel';
 import { ACTIVITY_TITLE_KEY, isBuiltinActivityKey } from './sessionSidebarActivityLabels';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { useUIStore } from '@/stores/useUIStore';
 import { TopLevelFolderCreateDialog } from './projects/TopLevelFolderCreateDialog';
 import { ProjectCaptionMenuItemContent } from './projects/projectCaptionMenuItems';
 import { hasProjectCaptionNewFolderItem, useProjectCaptionMenuItems } from './projects/projectCaptionMenuItemsModel';
+
+const ADD_BUTTON_CLASS_NAME = 'absolute inset-e-0.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50';
 
 const stopPropagation = (event: React.SyntheticEvent) => { event.stopPropagation(); };
 
@@ -38,7 +46,7 @@ const AddProjectButton: React.FC<{ allowFolderCreate?: boolean }> = ({ allowFold
               onPointerDown={stopPropagation}
               onMouseDown={stopPropagation}
               onClick={stopPropagation}
-              className="absolute inset-e-0.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              className={ADD_BUTTON_CLASS_NAME}
               aria-label={label}
             >
               <Icon name="add" className="h-4 w-4" />
