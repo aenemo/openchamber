@@ -110,39 +110,18 @@ test('the caption menu checks the active sort order', async () => {
   }
 });
 
-test('the caption menu creates a root project folder through its new folder dialog', async () => {
+test('the caption menu dispatches a group-folder directory request for New folder', async () => {
   const menu = await renderCaptionMenu();
+  const { sessionEvents } = await import('@/lib/sessionEvents');
+  const requests: unknown[] = [];
+  const unsubscribe = sessionEvents.onDirectoryRequest((request) => { requests.push(request); });
   try {
-    const { useProjectsStore } = await import('@/stores/useProjectsStore');
-    const previous = useProjectsStore.getState();
-    try {
-      useProjectsStore.setState({ projects: [], activeProjectId: null, manualProjectOrder: [], projectFolders: [] });
-      await menu.openMenu();
-      const items = menu.menuItems();
-      await act(async () => { items[items.length - 1]?.click(); });
-      const dialog = document.querySelector('[role="dialog"]');
-      expect(dialog).not.toBe(null);
-      // SAFETY: the folder dialog renders text inputs for the folder name and directory, which this query collects.
-      const inputs = Array.from(dialog?.querySelectorAll('input') ?? []) as HTMLInputElement[];
-      expect(inputs.length).toBe(2);
-      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      await act(async () => {
-        nativeSetter?.call(inputs[0], 'Client A');
-        inputs[0]?.dispatchEvent(new Event('input', { bubbles: true }));
-        nativeSetter?.call(inputs[1], '~/projects/client-a');
-        inputs[1]?.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      await act(async () => {
-        dialog?.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      });
-      const folders = useProjectsStore.getState().projectFolders;
-      expect(folders.length).toBe(1);
-      expect(folders[0]?.name).toBe('Client A');
-      expect(folders[0]?.parentId).toBe(null);
-    } finally {
-      useProjectsStore.setState(previous, true);
-    }
+    await menu.openMenu();
+    const items = menu.menuItems();
+    await act(async () => { items[items.length - 1]?.click(); });
+    expect(requests).toEqual([{ mode: 'group-folder' }]);
   } finally {
+    unsubscribe();
     await menu.cleanup();
   }
 });
@@ -158,39 +137,18 @@ test('the projects add button offers Add project and New folder', async () => {
   }
 });
 
-test('picking New folder from the projects add button creates a root project folder through its dialog', async () => {
+test('picking New folder from the projects add button dispatches a group-folder directory request', async () => {
   const menu = await renderCaptionMenu();
+  const { sessionEvents } = await import('@/lib/sessionEvents');
+  const requests: unknown[] = [];
+  const unsubscribe = sessionEvents.onDirectoryRequest((request) => { requests.push(request); });
   try {
-    const { useProjectsStore } = await import('@/stores/useProjectsStore');
-    const previous = useProjectsStore.getState();
-    try {
-      useProjectsStore.setState({ projects: [], activeProjectId: null, manualProjectOrder: [], projectFolders: [] });
-      await menu.openAddMenu();
-      const item = menu.menuItems().find((entry) => entry.textContent?.trim() === 'New folder...');
-      await act(async () => { item?.click(); });
-      const dialog = document.querySelector('[role="dialog"]');
-      expect(dialog).not.toBe(null);
-      // SAFETY: the folder dialog renders text inputs for the folder name and directory, which this query collects.
-      const inputs = Array.from(dialog?.querySelectorAll('input') ?? []) as HTMLInputElement[];
-      expect(inputs.length).toBe(2);
-      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-      await act(async () => {
-        nativeSetter?.call(inputs[0], 'New folder');
-        inputs[0]?.dispatchEvent(new Event('input', { bubbles: true }));
-        nativeSetter?.call(inputs[1], '~/projects/new-folder');
-        inputs[1]?.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      await act(async () => {
-        dialog?.querySelector('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-      });
-      const folders = useProjectsStore.getState().projectFolders;
-      expect(folders.length).toBe(1);
-      expect(folders[0]?.name).toBe('New folder');
-      expect(folders[0]?.parentId).toBe(null);
-    } finally {
-      useProjectsStore.setState(previous, true);
-    }
+    await menu.openAddMenu();
+    const item = menu.menuItems().find((entry) => entry.textContent?.trim() === 'New folder...');
+    await act(async () => { item?.click(); });
+    expect(requests).toEqual([{ mode: 'group-folder' }]);
   } finally {
+    unsubscribe();
     await menu.cleanup();
   }
 });

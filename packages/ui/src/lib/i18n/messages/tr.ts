@@ -701,6 +701,8 @@ export const dict = {
   'sessions.sidebar.folders.newTopLevelFolderCreate': 'Create folder',
   'sessions.sidebar.folders.newTopLevelFolderCancel': 'Cancel',
   'sessions.sidebar.folders.newTopLevelFolderDirectoryRequired': 'Enter a directory for this folder.',
+  'sessions.sidebar.folders.addGroupFolder': 'Add Group Folder',
+  'sessions.sidebar.folders.groupFolderCreated': 'Created group folder.',
   'sessions.sidebar.folders.addProjectHere': 'Add project here',
   'sessions.sidebar.projectFolders.moveConfirmTitle': 'Move project',
   'sessions.sidebar.projectFolders.moveConfirmDescription': 'Move {projectName} from {sourceFolderName} to {targetFolderName}?',

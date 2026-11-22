@@ -18,9 +18,12 @@ type SessionCreateRequest = {
   projectId?: string | null;
 };
 
+export type DirectoryRequestMode = 'add-project' | 'group-folder';
+
 export type DirectoryRequest = {
   folderId?: string | null;
   initialDirectory?: string | null;
+  mode?: DirectoryRequestMode;
 };
 
 type DeleteListener = (request: SessionDeleteRequest) => void;

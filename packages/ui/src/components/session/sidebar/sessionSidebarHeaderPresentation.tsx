@@ -17,9 +17,8 @@ import {
 import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { useUIStore } from '@/stores/useUIStore';
-import { TopLevelFolderCreateDialog } from './projects/TopLevelFolderCreateDialog';
 import { ProjectCaptionMenuItemContent } from './projects/projectCaptionMenuItems';
-import { hasProjectCaptionNewFolderItem, useProjectCaptionMenuItems } from './projects/projectCaptionMenuItemsModel';
+import { useProjectCaptionMenuItems } from './projects/projectCaptionMenuItemsModel';
 
 const ADD_BUTTON_CLASS_NAME = 'absolute inset-e-0.5 top-1/2 z-10 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50';
 
@@ -28,13 +27,11 @@ const stopPropagation = (event: React.SyntheticEvent) => { event.stopPropagation
 const AddProjectButton: React.FC<{ allowFolderCreate?: boolean }> = ({ allowFolderCreate = false }) => {
   const { t } = useI18n();
   const shortcutOverrides = useUIStore((state) => state.shortcutOverrides);
-  const [createFolderOpen, setCreateFolderOpen] = React.useState(false);
-  const openFolderDialog = React.useCallback(() => { setCreateFolderOpen(true); }, []);
+  const onNewFolder = React.useCallback(() => { sessionEvents.requestDirectoryDialog({ mode: 'group-folder' }); }, []);
   const menuItems = useProjectCaptionMenuItems({
     onAddProject: () => sessionEvents.requestDirectoryDialog(),
-    onNewFolder: allowFolderCreate ? openFolderDialog : undefined,
+    onNewFolder: allowFolderCreate ? onNewFolder : undefined,
   });
-  const showFolderCreate = hasProjectCaptionNewFolderItem(menuItems);
   const label = t('sessions.sidebar.header.actions.addProject');
   return <>
     <DropdownMenu>
@@ -68,9 +65,6 @@ const AddProjectButton: React.FC<{ allowFolderCreate?: boolean }> = ({ allowFold
         ))}
       </DropdownMenuContent>
     </DropdownMenu>
-    {showFolderCreate ? (
-      <TopLevelFolderCreateDialog open={createFolderOpen} onOpenChange={setCreateFolderOpen} />
-    ) : null}
   </>;
 };
 

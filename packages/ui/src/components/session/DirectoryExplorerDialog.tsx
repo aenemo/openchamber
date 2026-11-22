@@ -46,7 +46,6 @@ import { cn, formatDirectoryName, formatPathForDisplay } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { formatProjectLabel } from './sidebar/utils';
 import { toast } from '@/components/ui';
-import { runtimeFetch } from '@/lib/runtime-fetch';
 import { useDeviceInfo } from '@/lib/device';
 import { handleDropdownNavigationKey } from '@/components/ui/dropdown-navigation';
 import { MobileOverlayPanel } from '@/components/ui/MobileOverlayPanel';
@@ -59,6 +58,23 @@ import {
   isFilesystemError,
   type FilesystemErrorReason,
 } from '@/lib/api/files-errors';
+import {
+  appendBrowsePathSegment,
+  cloneDirectoryName,
+  displayPathToAbsolutePath,
+  ensureBrowseDirectoryPath,
+  focusPathInput,
+  getBrowseDirectoryPath,
+  getBrowseLeafPathSegment,
+  hasTrailingPathSeparator,
+  isPrimaryModifierPressed,
+  lastPathSegment,
+  normalizeDirectoryPath,
+  normalizeSeparators,
+  resolveFreshFilesystemHome,
+} from './directoryExplorerDialogPaths';
+import { useGroupFolderMode, useGroupFolderName, useGroupFolderSubmit } from './useGroupFolderMode';
+import { defaultGroupFolderName } from './groupFolderMode';
 
 interface DirectoryExplorerDialogProps {
   open: boolean;
@@ -83,100 +99,13 @@ type ExplorerView = 'folder' | 'opencode' | 'clone';
 
 const LOADING_MESSAGE_DELAY_MS = 200;
 
-const normalizeSeparators = (value: string): string => value.replace(/\\/g, '/');
-
-const hasTrailingPathSeparator = (value: string): boolean => value.endsWith('/');
-
-const ensureBrowseDirectoryPath = (value: string): string => {
-  const trimmed = value.trim();
-  if (!trimmed || hasTrailingPathSeparator(trimmed)) return trimmed;
-  return `${trimmed}/`;
-};
-
-const getLastPathSeparatorIndex = (value: string): number => value.lastIndexOf('/');
-
-const getBrowseDirectoryPath = (value: string): string => {
-  if (hasTrailingPathSeparator(value)) return value;
-  const lastSeparator = getLastPathSeparatorIndex(value);
-  if (lastSeparator < 0) return value;
-  return value.slice(0, lastSeparator + 1);
-};
-
-const getBrowseLeafPathSegment = (value: string): string => {
-  const lastSeparator = getLastPathSeparatorIndex(value);
-  return value.slice(lastSeparator + 1);
-};
-
-const lastPathSegment = (value: string): string => {
-  const trimmed = trimTrailingSeparators(value);
-  return trimmed.slice(getLastPathSeparatorIndex(trimmed) + 1) || trimmed;
-};
-
-const appendBrowsePathSegment = (currentPath: string, segment: string): string => (
-  `${getBrowseDirectoryPath(currentPath)}${segment}/`
-);
-
-const normalizeDirectoryPath = (path: string | null | undefined): string | null => {
-  if (!path) return null;
-  const normalized = trimTrailingSeparators(normalizeSeparators(path.trim()));
-  if (!normalized) return null;
-  return normalized.toLowerCase();
-};
-
-const displayPathToAbsolutePath = (value: string, homeDirectory: string): string => {
-  const trimmed = value.trim();
-  if (trimmed === '~') return homeDirectory;
-  if (trimmed.startsWith('~/')) {
-    const rest = trimmed.slice(1);
-    return rest.startsWith('//') ? rest.slice(1) : `${homeDirectory}${rest}`;
-  }
-  return trimmed;
-};
-
-const cloneDirectoryName = (remoteUrl: string): string => {
-  const withoutQuery = remoteUrl.trim().split(/[?#]/, 1)[0] ?? '';
-  const name = withoutQuery.match(/([^/:]+?)(?:\.git)?\/?$/)?.[1]?.trim() ?? '';
-  return name === '.' || name === '..' ? '' : name;
-};
-
-const isPrimaryModifierPressed = (event: React.KeyboardEvent<HTMLInputElement>): boolean => {
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
-  return isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-};
-
-const focusPathInput = (input: HTMLInputElement | null): void => {
-  if (!input) return;
-  input.focus({ preventScroll: true });
-  const valueLength = input.value.length;
-  input.setSelectionRange(valueLength, valueLength);
-  input.scrollLeft = input.scrollWidth;
-};
-
-const resolveFreshFilesystemHome = async (): Promise<string | null> => {
-  try {
-    const response = await runtimeFetch('/api/fs/home', {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (response.ok) {
-      const data = await response.json() as { home?: unknown };
-      if (typeof data.home === 'string' && data.home.trim().length > 0) {
-        return normalizeSeparators(data.home.trim());
-      }
-    }
-  } catch {
-    // Fall back to the client helper below.
-  }
-
-  return opencodeClient.getFilesystemHome().catch(() => null);
-};
-
 export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = ({
   open,
   onOpenChange,
   onProjectAdded,
 }) => {
   const { t } = useI18n();
+  const isGroupFolderMode = useGroupFolderMode() && !onProjectAdded;
   const { git, sourceControl, runtime } = useRuntimeAPIs();
   const runtimeKey = getRuntimeKey();
   const openContextSurface = useUIStore((s) => s.openContextSurface);
@@ -211,17 +140,16 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const [browseReloadKey, setBrowseReloadKey] = React.useState(0);
   const [highlightedIndex, setHighlightedIndex] = React.useState(0);
   const [isAddingProject, setIsAddingProject] = React.useState(false);
-  const isConfirming = isAddingProject;
   const [isOpeningFinder, setIsOpeningFinder] = React.useState(false);
   const [requestedView, setRequestedView] = React.useState<ExplorerView>('folder');
   const [cloneRemoteUrl, setCloneRemoteUrl] = React.useState('');
   const [identityChoice, setIdentityChoice] = React.useState<{ key: string; id: string } | null>(null);
   const cloneController = React.useRef<AbortController | null>(null);
-  const openCodeProjects = useOpenCodeProjects(open && !runtime.isVSCode && !onProjectAdded, runtimeKey);
-  const view = requestedView === 'opencode' && openCodeProjects.length === 0 ? 'folder' : requestedView;
+  const openCodeProjects = useOpenCodeProjects(open && !runtime.isVSCode && !onProjectAdded && !isGroupFolderMode, runtimeKey);
+  const view = isGroupFolderMode ? 'folder' : requestedView === 'opencode' && openCodeProjects.length === 0 ? 'folder' : requestedView;
   const isCloneMode = view === 'clone';
   const isOpenCodeView = view === 'opencode';
-  const canSelect = !onProjectAdded && !isCloneMode;
+  const canSelect = !onProjectAdded && !isCloneMode && !isGroupFolderMode;
   const cloneRecovery = useGitOperationRecovery(open && isCloneMode ? 'clone' : null, git, sourceControl, { kind: 'clone' });
   const [showHidden, setShowHidden] = React.useState(false);
 
@@ -406,6 +334,11 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     if (!explorerRootDirectory) return '';
     return trimTrailingSeparators(displayPathToAbsolutePath(resolvedQuery, explorerRootDirectory));
   }, [explorerRootDirectory, resolvedQuery]);
+  const groupFolderName = useGroupFolderName(defaultGroupFolderName(targetPath));
+  const handleClose = React.useCallback(() => {
+    cloneController.current?.abort();
+    onOpenChange(false);
+  }, [onOpenChange]);
   const selectionPaths = React.useMemo(
     () => selectedPaths.filter((path) => Boolean(normalizeDirectoryPath(path)) && !addedProjectOf(path)),
     [addedProjectOf, selectedPaths]
@@ -431,7 +364,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     return joinBrowsePath(targetPath, name);
   }, [browseErrorReason, cloneRemoteUrl, exactEntry, isBrowseDirectoryMissing, isCloneMode, isLoading, resolvedQuery, targetPath]);
   const submitTarget = isCloneMode ? cloneDestination : targetPath;
-  const isAlreadyAdded = addedProjectOf(submitTarget) !== null;
+  const isAlreadyAdded = !isGroupFolderMode && addedProjectOf(submitTarget) !== null;
   const shouldCreateTarget = Boolean(
     targetPath
     && !isAlreadyAdded
@@ -441,16 +374,26 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       || (!hasTrailingPathSeparator(resolvedQuery) && browseFilterQuery.trim().length > 0 && exactEntry === null)
     )
   );
+  const groupFolderSubmit = useGroupFolderSubmit({
+    name: groupFolderName.name,
+    targetPath,
+    createTarget: shouldCreateTarget,
+    onClose: handleClose,
+  });
+  const isConfirming = isAddingProject || groupFolderSubmit.isSubmitting;
   const canAddProject = !isConfirming
     && !isOpeningFinder
-    && (isOpenCodeView || (
-      browseErrorReason !== 'os-permission'
-      && browseErrorReason !== 'invalid-response'
-      && browseErrorReason !== 'unknown'
-    ))
-    && (selectionPaths.length > 0 || (!isOpenCodeView && !isAlreadyAdded && Boolean(submitTarget)));
+    && (isGroupFolderMode
+      ? Boolean(targetPath) && Boolean(groupFolderName.name.trim())
+        && (browseErrorReason === null || browseErrorReason === 'not-found')
+      : (isOpenCodeView || (
+        browseErrorReason !== 'os-permission'
+        && browseErrorReason !== 'invalid-response'
+        && browseErrorReason !== 'unknown'
+      ))
+        && (selectionPaths.length > 0 || (!isOpenCodeView && !isAlreadyAdded && Boolean(submitTarget))));
   const existingRepository = useExistingRepositorySummary(targetPath, { sourceControl, git },
-    open && view === 'folder' && !runtime.isVSCode && !isAlreadyAdded && !shouldCreateTarget && selectionPaths.length === 0);
+    open && view === 'folder' && !runtime.isVSCode && !isGroupFolderMode && !isAlreadyAdded && !shouldCreateTarget && selectionPaths.length === 0);
   React.useEffect(() => {
     if (existingRepository && !runtime.isVSCode) void refreshAccounts(sourceControl);
   }, [existingRepository, refreshAccounts, runtime.isVSCode, runtimeKey, sourceControl]);
@@ -504,23 +447,25 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const highlightedRow = rows[highlightedIndex] ?? null;
   const submitModifierLabel = formatShortcutForDisplay('mod');
   const submitTargetName = lastPathSegment(targetPath);
-  const submitActionLabel = selectionPaths.length > 0
-    ? t('directoryExplorerDialog.actions.addSelected', { count: selectionPaths.length })
-    : isCloneMode
-      ? isConfirming
-        ? t('directoryExplorerDialog.actions.cloning')
-        : isAlreadyAdded
-          ? t('directoryExplorerDialog.actions.alreadyAdded')
-          : t('directoryExplorerDialog.actions.cloneAndAdd')
-      : isOpenCodeView
-        ? t('directoryExplorerDialog.actions.addProject')
-        : isAlreadyAdded
-          ? t('directoryExplorerDialog.actions.alreadyAdded')
-          : isConfirming
-            ? t('directoryExplorerDialog.actions.adding')
-            : shouldCreateTarget
-              ? t('directoryExplorerDialog.actions.createNamed', { name: submitTargetName })
-              : t('directoryExplorerDialog.actions.addNamed', { name: submitTargetName });
+  const submitActionLabel = isGroupFolderMode
+    ? t('sessions.sidebar.folders.addGroupFolder')
+    : selectionPaths.length > 0
+      ? t('directoryExplorerDialog.actions.addSelected', { count: selectionPaths.length })
+      : isCloneMode
+        ? isConfirming
+          ? t('directoryExplorerDialog.actions.cloning')
+          : isAlreadyAdded
+            ? t('directoryExplorerDialog.actions.alreadyAdded')
+            : t('directoryExplorerDialog.actions.cloneAndAdd')
+        : isOpenCodeView
+          ? t('directoryExplorerDialog.actions.addProject')
+          : isAlreadyAdded
+            ? t('directoryExplorerDialog.actions.alreadyAdded')
+            : isConfirming
+              ? t('directoryExplorerDialog.actions.adding')
+              : shouldCreateTarget
+                ? t('directoryExplorerDialog.actions.createNamed', { name: submitTargetName })
+                : t('directoryExplorerDialog.actions.addNamed', { name: submitTargetName });
 
   React.useLayoutEffect(() => {
     const input = inputRef.current;
@@ -538,11 +483,6 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     if (!row) return;
     rowRefs.current.get(row.value)?.scrollIntoView({ block: 'nearest' });
   }, [highlightedIndex, rows]);
-
-  const handleClose = React.useCallback(() => {
-    cloneController.current?.abort();
-    onOpenChange(false);
-  }, [onOpenChange]);
 
   const openProjectDraft = React.useCallback((projectId: string, projectPath: string) => {
     if (onProjectAdded) {
@@ -571,6 +511,10 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const finalizeSelection = React.useCallback(async (target: string) => {
     if (runtimeKey !== getRuntimeKey()) return;
     if (isConfirming) return;
+    if (isGroupFolderMode) {
+      await groupFolderSubmit.submit(target);
+      return;
+    }
     if (isCloneMode && (!canSubmitClone || cloneController.current)) return;
     const capturedRuntime = runtimeKey;
     const selectionToAdd = isCloneMode
@@ -662,7 +606,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       cloneController.current = null;
       setIsAddingProject(false);
     }
-  }, [addProject, addProjects, addedProjectOf, addedProjectsByPath, canSubmitClone, cloneRecovery, cloneSelection, identityChosen, cloneRemoteUrl, existingRepository, git, handleClose, isCloneMode, isConfirming, mobileActions, openContextSurface, openProjectDraft, realPaths, runtimeKey, selectedGitIdentity, selectedPaths, shouldCreateTarget, sourceControl, targetPath, t]);
+  }, [addProject, addProjects, addedProjectOf, addedProjectsByPath, canSubmitClone, cloneRecovery, cloneSelection, groupFolderSubmit, identityChosen, cloneRemoteUrl, existingRepository, git, handleClose, isCloneMode, isConfirming, isGroupFolderMode, mobileActions, openContextSurface, openProjectDraft, realPaths, runtimeKey, selectedGitIdentity, selectedPaths, shouldCreateTarget, sourceControl, targetPath, t]);
 
   const browseToDisplayPath = React.useCallback((displayPath: string) => {
     setQuery(ensureBrowseDirectoryPath(displayPath));
@@ -784,6 +728,20 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
 
   const fieldsSection = isOpenCodeView ? null : (
     <div className={cn('flex flex-col gap-1.5 pb-2', isMobile ? 'pt-0' : 'ps-3 pe-11 pt-2')}>
+      {isGroupFolderMode ? (
+        <div dir="ltr" className={fieldClassName}>
+          <Input
+            inputSize="compact"
+            value={groupFolderName.name}
+            maxLength={80}
+            disabled={isConfirming}
+            onChange={(event) => groupFolderName.editName(event.target.value)}
+            placeholder={t('sessions.sidebar.folders.newTopLevelFolderNameLabel')}
+            aria-label={t('sessions.sidebar.folders.newTopLevelFolderNameLabel')}
+            className="min-w-0 flex-1 bg-transparent px-2 typography-ui-label shadow-none"
+          />
+        </div>
+      ) : null}
       {isCloneMode ? (
         <>
           <GitOperationStatus entry={cloneRecovery.entry} onRefresh={() => void cloneRecovery.refresh()} onCancel={() => void cloneRecovery.cancel()} />
@@ -918,7 +876,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
         children: (
           <>
             <span dir="auto" className="oc-ui-start-align min-w-0 flex-1 truncate typography-ui-label text-foreground">{row.name}</span>
-            {row.linkTarget ? (
+            {row.linkTarget && !isGroupFolderMode ? (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span className="flex min-w-0 max-w-[40%] shrink items-center gap-1 typography-meta text-muted-foreground">
@@ -931,9 +889,9 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
                 </TooltipContent>
               </Tooltip>
             ) : null}
-            {row.added ? (
+            {row.added && !isGroupFolderMode ? (
               <span className="typography-meta text-muted-foreground">{t('directoryExplorerDialog.browse.addedBadge')}</span>
-            ) : view === 'folder' && (!isMobile || onProjectAdded) ? (
+            ) : view === 'folder' && !isGroupFolderMode && (!isMobile || onProjectAdded) ? (
               <Button
                 variant="ghost"
                 size="xs"
@@ -1072,19 +1030,26 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       onSelect: () => selectView('folder', place),
     })),
   ];
-  if (!runtime.isVSCode) {
+  if (!runtime.isVSCode && !isGroupFolderMode) {
     places.push({ key: 'clone', label: t('directoryExplorerDialog.actions.cloneRepository'), icon: 'git-branch', pressed: isCloneMode, onSelect: () => selectView('clone'), startsGroup: true });
   }
-  if (openCodeProjects.length > 0) {
+  if (openCodeProjects.length > 0 && !isGroupFolderMode) {
     places.push({ key: 'opencode', label: t('directoryExplorerDialog.opencode.title'), icon: 'history', pressed: isOpenCodeView, onSelect: () => selectView('opencode') });
   }
+
+  const dialogTitle = isGroupFolderMode
+    ? t('sessions.sidebar.folders.newTopLevelFolderTitle')
+    : t('directoryExplorerDialog.actions.addProject');
+  const dialogDescription = isGroupFolderMode
+    ? t('sessions.sidebar.folders.newTopLevelFolderDirectoryHint')
+    : t('directoryExplorerDialog.description');
 
   if (isMobile) {
     return (
       <MobileOverlayPanel
         open={open}
         onClose={handleClose}
-        title={t('directoryExplorerDialog.actions.addProject')}
+        title={dialogTitle}
         className="h-[88dvh] max-h-[720px]"
         contentMaxHeightClassName="flex-1"
         footer={(
@@ -1116,8 +1081,8 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
         initialFocus={false}
       >
         <aside className="oc-tile flex w-44 shrink-0 flex-col max-sm:w-32 gap-0.5 overflow-y-auto p-2">
-          <DialogTitle className="px-2 pb-2.5 pt-1.5">{t('directoryExplorerDialog.actions.addProject')}</DialogTitle>
-          <DialogDescription className="sr-only">{t('directoryExplorerDialog.description')}</DialogDescription>
+          <DialogTitle className="px-2 pb-2.5 pt-1.5">{dialogTitle}</DialogTitle>
+          <DialogDescription className="sr-only">{dialogDescription}</DialogDescription>
           {places.map((place) => (
             <button
               key={place.key}

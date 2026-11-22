@@ -47,6 +47,3 @@ export const useProjectCaptionMenuItems = ({
     return items;
   }, [folderCreationEnabled, onAddProject, onNewFolder]);
 };
-
-export const hasProjectCaptionNewFolderItem = (items: ProjectCaptionMenuItem[]): boolean =>
-  items.some((item) => item.key === PROJECT_CAPTION_NEW_FOLDER_ITEM_KEY);

@@ -5,9 +5,8 @@ import { useI18n } from '@/lib/i18n';
 import { sessionEvents } from '@/lib/sessionEvents';
 import { useSessionDisplayStore, type ProjectSortOrder } from '@/stores/useSessionDisplayStore';
 import { PROJECT_SORT_CHOICES, PROJECT_SORT_LABEL_KEYS, applyProjectSortOrder, defaultPersistProjectSortOrder } from '../list/projectSort';
-import { TopLevelFolderCreateDialog } from './TopLevelFolderCreateDialog';
 import { ProjectCaptionMenuItemContent } from './projectCaptionMenuItems';
-import { hasProjectCaptionNewFolderItem, useProjectCaptionMenuItems } from './projectCaptionMenuItemsModel';
+import { useProjectCaptionMenuItems } from './projectCaptionMenuItemsModel';
 
 type ProjectCaptionSortMenuProps = {
   caption: string;
@@ -24,13 +23,11 @@ export const ProjectCaptionSortMenu: React.FC<ProjectCaptionSortMenuProps> = ({
 }) => {
   const { t } = useI18n();
   const projectSortOrder = useSessionDisplayStore((state) => state.projectSortOrder);
-  const [createFolderOpen, setCreateFolderOpen] = React.useState(false);
-  const openFolderDialog = React.useCallback(() => { setCreateFolderOpen(true); }, []);
+  const onNewFolder = React.useCallback(() => { sessionEvents.requestDirectoryDialog({ mode: 'group-folder' }); }, []);
   const menuItems = useProjectCaptionMenuItems({
     onAddProject: () => sessionEvents.requestDirectoryDialog(),
-    onNewFolder: openFolderDialog,
+    onNewFolder,
   });
-  const showFolderCreate = hasProjectCaptionNewFolderItem(menuItems);
   if (caption !== 'projects' || mobileVariant) return children;
   const child = React.isValidElement<{ sortLabel?: string | null }>(children)
     ? React.cloneElement(children, { sortLabel: projectSortOrder === 'manual' ? null : t(PROJECT_SORT_LABEL_KEYS[projectSortOrder]) })
@@ -61,9 +58,6 @@ export const ProjectCaptionSortMenu: React.FC<ProjectCaptionSortMenuProps> = ({
           ))}
         </ContextMenuContent>
       </ContextMenu>
-      {showFolderCreate ? (
-        <TopLevelFolderCreateDialog open={createFolderOpen} onOpenChange={setCreateFolderOpen} />
-      ) : null}
     </>
   );
 };
