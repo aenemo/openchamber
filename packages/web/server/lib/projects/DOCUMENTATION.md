@@ -6,7 +6,9 @@ Project directory activation and server-owned project config storage.
 `POST /api/openchamber/directory` validates a path, adds it to OpenChamber's
 project list if needed, and saves `activeProjectId` and `lastDirectory`.
 `{ create: true }` creates the directory before validation, including outside
-the previously active workspace. It does not restart OpenCode. If creation
+the previously active workspace. `{ createOnly: true }` also creates and
+validates (same reach, same validation) but registers no project and writes
+no settings; group-folder creation uses it. It does not restart OpenCode. If creation
 succeeds but validation or settings persistence fails, the directory remains;
 the route reports failure rather than removing files it may not own.
 

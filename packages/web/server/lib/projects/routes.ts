@@ -25,7 +25,8 @@ const hasReadableMessage = (value: unknown): value is { message?: unknown } => v
 const directoryRequestSchema = z.object({
   path: z.string().trim().catch(''),
   create: z.literal(true).catch(false),
-}).catch({ path: '', create: false });
+  createOnly: z.literal(true).catch(false),
+}).catch({ path: '', create: false, createOnly: false });
 
 const respondWithError = (res: Response, cause: unknown, fallbackMessage: string) => {
   const message = cause instanceof Error ? cause.message : fallbackMessage;
@@ -40,12 +41,12 @@ export const registerProjectDirectoryRoutes = (app: Application, dependencies: P
 
   app.post('/api/openchamber/directory', async (req, res) => {
     try {
-      const { path: requestedPath, create } = directoryRequestSchema.parse(req.body);
+      const { path: requestedPath, create, createOnly } = directoryRequestSchema.parse(req.body);
       if (!requestedPath) {
         return res.status(400).json({ error: 'Path is required' });
       }
 
-      if (create) {
+      if (create || createOnly) {
         await fsPromises.mkdir(path.resolve(requestedPath), { recursive: true });
       }
 
@@ -55,6 +56,10 @@ export const registerProjectDirectoryRoutes = (app: Application, dependencies: P
       }
 
       const resolvedPath = validated.directory;
+      if (createOnly) {
+        return res.json({ success: true, path: resolvedPath });
+      }
+
       const currentSettings = await readSettingsFromDisk();
       const existingProjects = sanitizeProjects(currentSettings.projects) || [];
       const existing = existingProjects.find((project) => project.path === resolvedPath) || null;

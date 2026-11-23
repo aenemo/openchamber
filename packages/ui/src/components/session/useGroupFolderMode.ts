@@ -39,26 +39,11 @@ const useDirectoryRequestState = (): DirectoryRequestState => (
 
 export const useGroupFolderMode = (): boolean => useDirectoryRequestState().mode === 'group-folder';
 
-type GroupFolderNameState = {
-  name: string;
-  editName: (value: string) => void;
-};
-
-export const useGroupFolderName = (defaultName: string): GroupFolderNameState => {
-  const { token } = useDirectoryRequestState();
-  const [editedName, setEditedName] = React.useState<{ token: number; value: string } | null>(null);
-  const name = editedName && editedName.token === token ? editedName.value : defaultName;
-  const editName = React.useCallback((value: string) => {
-    setEditedName({ token: currentRequestState.token, value });
-  }, []);
-  return React.useMemo(() => ({ name, editName }), [editName, name]);
-};
-
 const createGroupFolderDirectory = async (directory: string): Promise<void> => {
-  const response = await runtimeFetch('/api/fs/mkdir', {
+  const response = await runtimeFetch('/api/openchamber/directory', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: directory }),
+    body: JSON.stringify({ path: directory, createOnly: true }),
   });
   if (response.ok) return;
   const failure = await response.json().catch(() => null);
@@ -66,23 +51,27 @@ const createGroupFolderDirectory = async (directory: string): Promise<void> => {
 };
 
 type GroupFolderSubmitOptions = {
-  name: string;
-  targetPath: string;
-  createTarget: boolean;
   onClose: () => void;
 };
 
-export const useGroupFolderSubmit = ({ name, targetPath, createTarget, onClose }: GroupFolderSubmitOptions) => {
+export const useGroupFolderSubmit = ({ onClose }: GroupFolderSubmitOptions) => {
   const { t } = useI18n();
   const addProjectFolder = useProjectsStore((state) => state.addProjectFolder);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
   const submit = React.useCallback(async (target: string) => {
     if (isSubmitting) return;
-    const resolution = resolveGroupFolderSubmit(name, target, createTarget && target === targetPath);
-    if (resolution.status !== 'ready') return;
+    const { projects, projectFolders } = useProjectsStore.getState();
+    const resolution = resolveGroupFolderSubmit(target, projectFolders, projects);
+    if (resolution.status === 'invalid') return;
+    if (resolution.status === 'conflict') {
+      toast.error(t(resolution.reason === 'directory'
+        ? 'sessions.sidebar.folders.groupFolderDirectoryConflict'
+        : 'sessions.sidebar.folders.groupFolderNameConflict'));
+      return;
+    }
     setIsSubmitting(true);
     try {
-      if (resolution.createDirectory) await createGroupFolderDirectory(resolution.directory);
+      await createGroupFolderDirectory(resolution.directory);
       const folder = addProjectFolder(resolution.name, null, resolution.directory);
       if (!folder) {
         toast.error(t('directoryExplorerDialog.toast.failedToAddProject'));
@@ -97,6 +86,6 @@ export const useGroupFolderSubmit = ({ name, targetPath, createTarget, onClose }
     } finally {
       setIsSubmitting(false);
     }
-  }, [addProjectFolder, createTarget, isSubmitting, name, onClose, t, targetPath]);
+  }, [addProjectFolder, isSubmitting, onClose, t]);
   return { isSubmitting, submit };
 };

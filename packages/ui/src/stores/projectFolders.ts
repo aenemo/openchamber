@@ -4,6 +4,7 @@ import { normalizePath } from '@/lib/pathNormalization';
 import { getRuntimeApiBaseUrl } from '@/lib/runtime-switch';
 import { createProjectFolderId } from '@/lib/projectId';
 import { pickDeterministicLeastUsedColor } from '@/lib/colorPresets';
+import { groupFolderDirectoryConflict, groupFolderNameConflict } from '@/components/session/groupFolderMode';
 import { parseProjectFolders } from '@/lib/settings/parsers';
 import type { ProjectEntry } from '@/lib/api/types';
 import type { ProjectFolder } from '@/lib/projectFolders/tree';
@@ -198,6 +199,14 @@ export const createProjectFolderSlice = (
       return null;
     }
     const folderDirectory = targetParent ? null : normalizePath(directory);
+    if (targetParent === null) {
+      if (groupFolderNameConflict(trimmed, projectFolders, projects)) {
+        return null;
+      }
+      if (groupFolderDirectoryConflict(folderDirectory ?? '', projectFolders)) {
+        return null;
+      }
+    }
     const now = Date.now();
     const folder: ProjectFolder = {
       id: createProjectFolderId(),

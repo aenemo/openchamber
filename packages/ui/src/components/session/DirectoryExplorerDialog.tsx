@@ -73,8 +73,8 @@ import {
   normalizeSeparators,
   resolveFreshFilesystemHome,
 } from './directoryExplorerDialogPaths';
-import { useGroupFolderMode, useGroupFolderName, useGroupFolderSubmit } from './useGroupFolderMode';
-import { defaultGroupFolderName } from './groupFolderMode';
+import { useGroupFolderMode, useGroupFolderSubmit } from './useGroupFolderMode';
+import { defaultGroupFolderName, groupFolderConflictOf } from './groupFolderMode';
 
 interface DirectoryExplorerDialogProps {
   open: boolean;
@@ -115,6 +115,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
   const instanceSshHosts = React.useMemo(() => instanceSshHostsFrom(sourceControlIdentities), [sourceControlIdentities]);
   const homeDirectory = useDirectoryStore((s) => s.homeDirectory);
   const projects = useProjectsStore((s) => s.projects);
+  const projectFolders = useProjectsStore((s) => s.projectFolders);
   const { addProject, addProjects, initialDirectory } = useDirectoryExplorerFolderTarget(open);
   const [selectedPaths, setSelectedPaths] = React.useState<string[]>([]);
   const setSessionSwitcherOpen = useUIStore((s) => s.setSessionSwitcherOpen);
@@ -334,7 +335,10 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     if (!explorerRootDirectory) return '';
     return trimTrailingSeparators(displayPathToAbsolutePath(resolvedQuery, explorerRootDirectory));
   }, [explorerRootDirectory, resolvedQuery]);
-  const groupFolderName = useGroupFolderName(defaultGroupFolderName(targetPath));
+  const groupFolderConflict = React.useMemo(
+    () => (isGroupFolderMode ? groupFolderConflictOf(targetPath, projectFolders, projects) : null),
+    [isGroupFolderMode, projectFolders, projects, targetPath],
+  );
   const handleClose = React.useCallback(() => {
     cloneController.current?.abort();
     onOpenChange(false);
@@ -374,17 +378,13 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
       || (!hasTrailingPathSeparator(resolvedQuery) && browseFilterQuery.trim().length > 0 && exactEntry === null)
     )
   );
-  const groupFolderSubmit = useGroupFolderSubmit({
-    name: groupFolderName.name,
-    targetPath,
-    createTarget: shouldCreateTarget,
-    onClose: handleClose,
-  });
+  const groupFolderSubmit = useGroupFolderSubmit({ onClose: handleClose });
   const isConfirming = isAddingProject || groupFolderSubmit.isSubmitting;
   const canAddProject = !isConfirming
     && !isOpeningFinder
     && (isGroupFolderMode
-      ? Boolean(targetPath) && Boolean(groupFolderName.name.trim())
+      ? Boolean(targetPath) && Boolean(defaultGroupFolderName(targetPath))
+        && groupFolderConflict === null
         && (browseErrorReason === null || browseErrorReason === 'not-found')
       : (isOpenCodeView || (
         browseErrorReason !== 'os-permission'
@@ -728,19 +728,12 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
 
   const fieldsSection = isOpenCodeView ? null : (
     <div className={cn('flex flex-col gap-1.5 pb-2', isMobile ? 'pt-0' : 'ps-3 pe-11 pt-2')}>
-      {isGroupFolderMode ? (
-        <div dir="ltr" className={fieldClassName}>
-          <Input
-            inputSize="compact"
-            value={groupFolderName.name}
-            maxLength={80}
-            disabled={isConfirming}
-            onChange={(event) => groupFolderName.editName(event.target.value)}
-            placeholder={t('sessions.sidebar.folders.newTopLevelFolderNameLabel')}
-            aria-label={t('sessions.sidebar.folders.newTopLevelFolderNameLabel')}
-            className="min-w-0 flex-1 bg-transparent px-2 typography-ui-label shadow-none"
-          />
-        </div>
+      {isGroupFolderMode && groupFolderConflict ? (
+        <p className="typography-micro text-status-error">
+          {t(groupFolderConflict === 'directory'
+            ? 'sessions.sidebar.folders.groupFolderDirectoryConflict'
+            : 'sessions.sidebar.folders.groupFolderNameConflict')}
+        </p>
       ) : null}
       {isCloneMode ? (
         <>

@@ -54,6 +54,28 @@ describe('OpenChamber project directory route', () => {
     expect(dependencies.fsPromises.mkdir).not.toHaveBeenCalled();
   });
 
+  it('creates a directory outside the workspace without registering a project when createOnly is set', async () => {
+    const { app, dependencies } = createApp();
+
+    const response = await request(app)
+      .post('/api/openchamber/directory')
+      .send({ path: '/projects/group-only', createOnly: true })
+      .expect(200);
+
+    expect(dependencies.fsPromises.mkdir).toHaveBeenCalledWith(path.resolve('/projects/group-only'), { recursive: true });
+    expect(dependencies.validateDirectoryPath).toHaveBeenCalledWith('/projects/group-only');
+    expect(dependencies.readSettingsFromDisk).not.toHaveBeenCalled();
+    expect(dependencies.persistSettings).not.toHaveBeenCalled();
+    expect(response.body).toEqual({ success: true, path: '/projects/group-only' });
+  });
+
+  it.each([false, 'true', 1, null, {}, []].map((createOnly) => [createOnly]))('creates nothing for a non-literal createOnly value: %j', async (createOnly) => {
+    const { app, dependencies } = createApp();
+    await request(app).post('/api/openchamber/directory')
+      .send({ path: '/projects/existing', createOnly }).expect(200);
+    expect(dependencies.fsPromises.mkdir).not.toHaveBeenCalled();
+  });
+
   it.each([false, 'true', 1, null, {}, []].map((create) => [create]))('creates nothing for a non-literal create value: %j', async (create) => {
     const { app, dependencies } = createApp();
     await request(app).post('/api/openchamber/directory')
