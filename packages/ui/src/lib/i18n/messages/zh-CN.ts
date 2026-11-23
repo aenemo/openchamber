@@ -800,6 +800,7 @@ export const dict: Record<I18nKey, string> = {
   'sessions.sidebar.projectFolders.moveConfirmCancel': 'Cancel',
   'sessions.sidebar.projectFolders.moveConfirmMoving': 'Moving project...',
   'sessions.sidebar.projectFolders.moveConfirmFailed': 'Failed to move the project',
+  'sessions.sidebar.projectFolders.moveConfirmBusy': 'The project folder is in use. Stop sessions, terminals and dev servers running in the project, close editors using it, then retry.',
   'sessions.sidebar.projectFolders.moveConfirmSuccess': 'Project moved',
   'sessions.sidebar.folders.removeFromFolder': '从文件夹中移除',
   'sessions.sidebar.folders.moveToFolder': '移动到文件夹',

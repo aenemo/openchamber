@@ -41,7 +41,10 @@ The interval reopens the watcher before checking, so Linux/Windows folder deleti
       destination is the source itself. The check runs before the rename, so
       a file created in between can still be replaced. Moving a folder into
       itself or into one of its subfolders returns `400`; a missing source
-      returns `404` with `reason: 'not-found'`.
+      returns `404` with `reason: 'not-found'`. A rename that stays locked is
+      retried, then returns `409` with `reason: 'busy'` on a Windows
+      `EBUSY`/`EPERM`/`EACCES` lock, with delays of 100/200/400/800ms and
+      five attempts total.
      - `POST /api/fs/reveal`
      - `POST /api/fs/clone`
      - `POST /api/fs/exec`

@@ -1,5 +1,6 @@
 import { createRealpathCache } from '../path-realpath-cache.js';
 import { canonicalDirectoryPath } from './canonical-path.js';
+import { handleRenameRequest } from './rename.js';
 import { redactGitText } from '../git/redaction.js';
 import { resolveByteRange } from './byte-range.js';
 import { injectPreviewBridge } from './preview-bridge.js';
@@ -37,17 +38,17 @@ interface FsBody {
   background?: unknown;
 }
 
-const hasBodyFields = (value: unknown): value is FsBody => value !== null && value !== undefined;
+export const hasBodyFields = (value: unknown): value is FsBody => value !== null && value !== undefined;
 const hasErrorFields = (value: unknown): value is {
   message?: unknown; code?: unknown; status?: unknown; uploadTooLarge?: unknown;
 } => value !== null && value !== undefined;
-const errorFields = (cause: unknown) => hasErrorFields(cause) ? cause : undefined;
-const isStringInput = (value: unknown): value is string => typeof value === 'string';
+export const errorFields = (cause: unknown) => hasErrorFields(cause) ? cause : undefined;
+export const isStringInput = (value: unknown): value is string => typeof value === 'string';
 const isOptionalFileMiss = (value: unknown): value is { code: string } => {
   const code = errorFields(value)?.code;
   return isStringInput(code) && ['ENOENT', 'ENOTDIR', 'EINVAL', 'ENAMETOOLONG'].includes(code);
 };
-const isErrorObject = (value: unknown): value is { code?: unknown; uploadTooLarge?: unknown } =>
+export const isErrorObject = (value: unknown): value is { code?: unknown; uploadTooLarge?: unknown } =>
   Boolean(value && typeof value === 'object');
 const isCallable = (value: unknown): value is (...args: never[]) => void => typeof value === 'function';
 
@@ -195,13 +196,13 @@ const createPreviewGrants = ({ crypto = globalThis.crypto, now = () => Date.now(
   };
 };
 
-const isOsPermissionError = (error: unknown): error is { code: 'EACCES' | 'EPERM' } => Boolean(
+export const isOsPermissionError = (error: unknown): error is { code: 'EACCES' | 'EPERM' } => Boolean(
   error
   && typeof error === 'object'
   && (errorFields(error)?.code === 'EACCES' || errorFields(error)?.code === 'EPERM')
 );
 
-const sendOsPermissionDenied = (res: Response, message: string) => (
+export const sendOsPermissionDenied = (res: Response, message: string) => (
   res.status(403).json({ error: message, reason: 'os-permission' })
 );
 
@@ -352,7 +353,7 @@ const GIT_READ_CACHE_MAX_BYTES = 1024 * 1024;
 const gitReadEntryBytes = (key: string, result: CommandResult) =>
   key.length + (result?.stdout?.length || 0) + (result?.stderr?.length || 0);
 
-const isPathWithinRoot = (resolvedPath: string, rootPath: string | null | undefined, path: typeof nodePath, os: FsRouteDependencies['os']) => {
+export const isPathWithinRoot = (resolvedPath: string, rootPath: string | null | undefined, path: typeof nodePath, os: FsRouteDependencies['os']) => {
   const resolvedRoot = path.resolve(rootPath || os.homedir());
   const relative = path.relative(resolvedRoot, resolvedPath);
   if (relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -432,7 +433,7 @@ const resolveChatsPathWithoutProject = async ({ targetPath, chatsRoots, path, os
   return null;
 };
 
-const resolveWorkspacePathFromContext = async ({ req, targetPath, resolveProjectDirectory, path, os, fsPromises, normalizeDirectoryPath, managedRoots, chatsRoots }: WorkspaceContextOptions): Promise<WorkspacePathResult> => {
+export const resolveWorkspacePathFromContext = async ({ req, targetPath, resolveProjectDirectory, path, os, fsPromises, normalizeDirectoryPath, managedRoots, chatsRoots }: WorkspaceContextOptions): Promise<WorkspacePathResult> => {
   const resolvedProject = await resolveProjectDirectory(req);
   if (!resolvedProject.directory) {
     const chatsPath = await resolveChatsPathWithoutProject({ targetPath, chatsRoots, path, os, fsPromises, normalizeDirectoryPath });
@@ -1763,82 +1764,15 @@ export const registerFsRoutes = (app: Application, dependencies: FsRouteDependen
     }
   });
 
-  app.post('/api/fs/rename', async (req, res) => {
-    const { oldPath, newPath } = hasBodyFields(req.body) ? req.body : {};
-    if (!oldPath || !isStringInput(oldPath)) {
-      return res.status(400).json({ error: 'oldPath is required' });
-    }
-    if (!newPath || !isStringInput(newPath)) {
-      return res.status(400).json({ error: 'newPath is required' });
-    }
-
-    try {
-      const resolvedOld = await resolveWorkspacePathFromContext({
-        fsPromises,
-        req,
-        targetPath: oldPath,
-        resolveProjectDirectory,
-        path,
-        os,
-        normalizeDirectoryPath,
-        managedRoots,
-        chatsRoots,
-      });
-      if (!resolvedOld.ok) {
-        return res.status(400).json({ error: resolvedOld.error });
-      }
-
-      const resolvedNew = await resolveWorkspacePathFromContext({
-        fsPromises,
-        req,
-        targetPath: newPath,
-        resolveProjectDirectory,
-        path,
-        os,
-        normalizeDirectoryPath,
-        managedRoots,
-        chatsRoots,
-      });
-      if (!resolvedNew.ok) {
-        return res.status(400).json({ error: resolvedNew.error });
-      }
-
-      if (resolvedOld.base !== resolvedNew.base) {
-        return res.status(400).json({ error: 'Source and destination must share the same workspace root' });
-      }
-
-      if (
-        resolvedOld.resolved !== resolvedNew.resolved
-        && isPathWithinRoot(resolvedNew.resolved, resolvedOld.resolved, path, os)
-      ) {
-        return res.status(400).json({ error: 'Cannot move a folder into itself' });
-      }
-
-      const [sourceStats, destinationStats] = await Promise.all([
-        fsPromises.lstat(resolvedOld.resolved),
-        fsPromises.lstat(resolvedNew.resolved).catch((error) => {
-          if (errorFields(error)?.code === 'ENOENT') return null;
-          throw error;
-        }),
-      ]);
-      if (destinationStats && (destinationStats.dev !== sourceStats.dev || destinationStats.ino !== sourceStats.ino)) {
-        return res.status(409).json({ error: 'Destination path already exists', reason: 'already-exists' });
-      }
-
-      await fsPromises.rename(resolvedOld.resolved, resolvedNew.resolved);
-      return res.json({ success: true, path: resolvedNew.resolved });
-    } catch (error) {
-      const err = error;
-      if (isErrorObject(err) && err.code === 'ENOENT') {
-        return res.status(404).json({ error: 'Source path not found', reason: 'not-found' });
-      }
-      if (isOsPermissionError(err)) {
-        return sendOsPermissionDenied(res, 'Access denied');
-      }
-      console.error('Failed to rename path:', error);
-      return res.status(500).json({ error: (error && errorFields(error)?.message) || 'Failed to rename path' });
-    }
-  });
+  app.post('/api/fs/rename', (req, res) => handleRenameRequest(req, res, {
+    fsPromises,
+    path,
+    os,
+    normalizeDirectoryPath,
+    resolveProjectDirectory,
+    managedRoots,
+    chatsRoots,
+  }));
 
   app.post('/api/fs/reveal', async (req, res) => {
     const { path: targetPath } = hasBodyFields(req.body) ? req.body : {};

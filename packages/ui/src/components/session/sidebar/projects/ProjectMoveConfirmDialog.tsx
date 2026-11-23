@@ -57,7 +57,7 @@ export const ProjectMoveConfirmDialog: React.FC<ProjectMoveConfirmDialogProps> =
           <DialogDescription>
             {t('sessions.sidebar.projectFolders.moveConfirmDescription', {
               projectName,
-              sourceFolderName: plan.sourceFolder.name,
+              sourceFolderName: plan.sourceFolder?.name ?? t('sessions.sidebar.projectFolders.deleteMoveToRoot'),
               targetFolderName: plan.targetFolder.name,
             })}
           </DialogDescription>

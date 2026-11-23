@@ -8,6 +8,7 @@ export type FilesystemErrorReason =
   | 'too-large'
   | 'outside-workspace'
   | 'invalid-response'
+  | 'busy'
   | 'unknown';
 
 export class FilesystemError extends Error {
@@ -43,6 +44,7 @@ export const parseFilesystemErrorReason = (value: unknown): FilesystemErrorReaso
     case 'too-large':
     case 'outside-workspace':
     case 'invalid-response':
+    case 'busy':
       return value;
     default:
       return 'unknown';

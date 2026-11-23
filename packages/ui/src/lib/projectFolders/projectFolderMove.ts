@@ -13,9 +13,9 @@ import { useProjectsStore } from '@/stores/useProjectsStore';
 
 export type ProjectMovePlan = {
   project: ProjectEntry;
-  sourceFolder: ProjectFolder;
+  sourceFolder: ProjectFolder | null;
   targetFolder: ProjectFolder;
-  sourceTop: ProjectFolder;
+  sourceTop: ProjectFolder | null;
   targetTop: ProjectFolder;
   beforePath: string;
   afterPath: string;
@@ -97,15 +97,24 @@ export const resolveProjectMovePlan = (
   const sourceFolder = project.folderId
     ? folders.find((folder) => folder.id === project.folderId) ?? null
     : null;
-  if (!sourceFolder) return null;
+  const sourceTop = sourceFolder ? getTopLevelFolder(folders, sourceFolder.id) : null;
 
-  const sourceTop = getTopLevelFolder(folders, sourceFolder.id);
   const targetTop = getTopLevelFolder(folders, targetFolder.id);
-  if (!sourceTop || !targetTop || !isCrossTopLevelMove(folders, sourceFolder.id, targetFolder.id)) return null;
+  if (!targetTop) return null;
 
-  const sourceDirectory = folderDirectory(sourceTop);
   const targetDirectory = folderDirectory(targetTop);
-  if (!sourceDirectory || !targetDirectory || sourceDirectory === targetDirectory) return null;
+  if (!targetDirectory) return null;
+
+  if (sourceTop && sourceFolder) {
+    const sourceDirectory = folderDirectory(sourceTop);
+    if (
+      !isCrossTopLevelMove(folders, sourceFolder.id, targetFolder.id)
+      || !sourceDirectory
+      || sourceDirectory === targetDirectory
+    ) {
+      return null;
+    }
+  }
 
   const beforePath = normalizePath(project.path);
   if (!beforePath) return null;
@@ -202,11 +211,14 @@ export const useProjectMoveWithConfirm = () => {
         body: JSON.stringify({ oldPath: plan.beforePath, newPath: plan.afterPath }),
       });
       if (!response.ok) {
-        const payload: { error?: string } | null = await response.json().catch(() => null);
-        const message = payload?.error || t('sessions.sidebar.projectFolders.moveConfirmFailed');
+        const payload: { error?: string; reason?: string } | null = await response.json().catch(() => null);
+        const busy = payload?.reason === 'busy';
+        const message = busy
+          ? t('sessions.sidebar.projectFolders.moveConfirmBusy')
+          : payload?.error || t('sessions.sidebar.projectFolders.moveConfirmFailed');
         setError(message);
         toast.error(t('sessions.sidebar.projectFolders.moveConfirmFailed'), {
-          description: payload?.error,
+          description: busy ? t('sessions.sidebar.projectFolders.moveConfirmBusy') : payload?.error,
         });
         return;
       }

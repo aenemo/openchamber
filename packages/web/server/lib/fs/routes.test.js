@@ -652,6 +652,39 @@ describe('fs rename', () => {
     return getRoute('POST', '/api/fs/rename');
   };
   const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
+  const busy = () => Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
+  const freeDestinationStats = () => vi.fn(async (targetPath) => {
+    if (targetPath === '/repo/a.txt') return { dev: 1, ino: 10 };
+    throw missing();
+  });
+
+  it('retries a busy rename before succeeding', async () => {
+    const fsPromises = {
+      lstat: freeDestinationStats(),
+      rename: vi.fn()
+        .mockRejectedValueOnce(busy())
+        .mockResolvedValueOnce(undefined),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises)({ body: { oldPath: '/repo/a.txt', newPath: '/repo/b.txt' } }, res);
+
+    expect(res.body).toEqual({ success: true, path: '/repo/b.txt' });
+    expect(fsPromises.rename).toHaveBeenCalledTimes(2);
+    expect(fsPromises.rename).toHaveBeenLastCalledWith('/repo/a.txt', '/repo/b.txt');
+  });
+
+  it('reports a busy path when rename retries are exhausted', async () => {
+    const fsPromises = {
+      lstat: freeDestinationStats(),
+      rename: vi.fn(async () => { throw busy(); }),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises)({ body: { oldPath: '/repo/a.txt', newPath: '/repo/b.txt' } }, res);
+
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toEqual({ error: 'Path is in use', reason: 'busy' });
+    expect(fsPromises.rename).toHaveBeenCalledTimes(5);
+  });
 
   it('renames when the destination is free', async () => {
     const fsPromises = {
