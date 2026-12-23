@@ -51,7 +51,7 @@ const lastProjectPathSegment = (path: string): string => {
   return trimmed.slice(trimmed.lastIndexOf('/') + 1);
 };
 
-export const getTopLevelFolder = (
+const getTopLevelFolder = (
   folders: readonly ProjectFolder[],
   folderId: string | null | undefined,
 ): ProjectFolder | null => {
@@ -70,7 +70,7 @@ const folderDirectory = (folder: ProjectFolder | null): string | null => (
   folder ? normalizePath(folder.directory ?? null) : null
 );
 
-export const isCrossTopLevelMove = (
+const isCrossTopLevelMove = (
   folders: readonly ProjectFolder[],
   sourceFolderId: string | null | undefined,
   targetFolderId: string | null | undefined,
@@ -147,14 +147,6 @@ export const requestAddProjectToFolder = (
     initialDirectory: folderDirectory(top),
   });
   return true;
-};
-
-export type ProjectMoveConfirmation = {
-  plan: ProjectMovePlan | null;
-  busy: boolean;
-  error: string | null;
-  onConfirm: () => void;
-  onCancel: () => void;
 };
 
 export const useProjectMoveWithConfirm = () => {

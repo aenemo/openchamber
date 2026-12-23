@@ -8,7 +8,7 @@ type DirectoryExplorerFolderTargetState = {
   initialDirectory: string | null;
 };
 
-export type DirectoryExplorerFolderTarget = DirectoryExplorerFolderTargetState & {
+type DirectoryExplorerFolderTarget = DirectoryExplorerFolderTargetState & {
   addProject: (path: string) => Promise<ProjectEntry | null>;
   addProjects: (paths: string[]) => Promise<ProjectEntry[]>;
 };

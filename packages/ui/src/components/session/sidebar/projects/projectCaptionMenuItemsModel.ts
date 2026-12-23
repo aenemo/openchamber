@@ -19,7 +19,7 @@ type ProjectCaptionMenuItemsOptions = {
   canCreateFolder?: boolean;
 };
 
-export const canCreateProjectFolder = (): boolean => !isVSCodeRuntime();
+const canCreateProjectFolder = (): boolean => !isVSCodeRuntime();
 
 export const useProjectCaptionMenuItems = ({
   onAddProject,
