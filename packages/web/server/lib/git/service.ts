@@ -15,6 +15,7 @@ import { readProjectStartCommand } from '../opencode/project-start-command.js';
 import { normalizeGitOutputPath } from './output-path.js';
 import { overlayEnvironment } from '../environment/variables.js';
 import { primaryWorktreeRootFromGitDir, unsupportedRepositoryRootReason } from './repository-root.js';
+import { trackDirectoryRemoval, waitForDirectoryRemoval } from '../fs/directory-removal-hold.js';
 import { resolveSshAuthSock } from './ssh-auth-sock.js';
 import { randomUUID } from 'crypto';
 import { worktreeBootstrapFailureMessage } from './worktree-bootstrap-storage.js';
@@ -6066,38 +6067,8 @@ const disposeWorktreeInstanceBestEffort = async (disposeInstance: WorktreeRemova
   }
 };
 
-const worktreeRemovalsInProgress = new Set<{ root: string; settled: Promise<void> }>();
-
-const canonicalPathOfExistingAncestor = async (input: string) => {
-  const absolutePath = path.resolve(input);
-  for (let current = absolutePath; ; current = path.dirname(current)) {
-    const realPath = await fsp.realpath(current).catch(() => null);
-    if (realPath !== null || path.dirname(current) === current) {
-      const normalized = path.normalize(path.join(realPath ?? current, path.relative(current, absolutePath)));
-      return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-    }
-  }
-};
-
-const trackWorktreeRemoval = (canonicalDirectory: string) => {
-  let settle: (() => void) | undefined;
-  const removal = { root: canonicalDirectory, settled: new Promise<void>((resolve) => { settle = resolve; }) };
-  worktreeRemovalsInProgress.add(removal);
-  return () => {
-    worktreeRemovalsInProgress.delete(removal);
-    settle?.();
-  };
-};
-
 export async function waitForWorktreeRemoval(directory: string) {
-  if (worktreeRemovalsInProgress.size === 0) return;
-  const key = toBootstrapStateKey(directory);
-  if (!key) return;
-  const target = await canonicalPathOfExistingAncestor(key);
-  const pending = [...worktreeRemovalsInProgress]
-    .filter((removal) => isInsideOrSameDirectory(removal.root, target))
-    .map((removal) => removal.settled);
-  await Promise.all(pending);
+  await waitForDirectoryRemoval(directory);
 }
 
 const WORKTREE_BUSY_RETRY_DELAYS_MS = [250, 500, 1000, 2000];
@@ -6401,7 +6372,7 @@ export async function removeWorktree(directory: string, input: WorktreeRemovalIn
 
   await clearWorktreeBootstrapState(matchedEntry.worktree, bootstrapStore);
   const createdByCommand = await readWorktreeCreatedByCommand(matchedEntry.worktree);
-  const settleRemoval = trackWorktreeRemoval(targetCanonical);
+  const settleRemoval = await trackDirectoryRemoval(targetCanonical);
   const releaseInstance = () => disposeWorktreeInstanceBestEffort(input?.disposeInstance, matchedEntry.worktree);
   try {
     await releaseInstance();

@@ -80,6 +80,7 @@ export interface FsRouteDependencies {
   cloneRepository?: ReturnType<typeof createNetworkOperations>['cloneRepository'];
   environmentRuntime?: EnvironmentRuntime | null;
   projectRealpath?: (value: string) => Promise<string>;
+  releaseDirectoryLocations?: ((directory: string) => Promise<void>) | undefined;
 }
 
 interface WorkspacePathOptions {
@@ -699,6 +700,7 @@ export const registerFsRoutes = (app: Application, dependencies: FsRouteDependen
     cloneRepository,
     environmentRuntime = null,
     projectRealpath = fsPromises.realpath.bind(fsPromises),
+    releaseDirectoryLocations,
   } = dependencies;
   const chatsRoot = managedChatsRoot && managedChatsRoot.trim()
     ? path.resolve(managedChatsRoot.trim())
@@ -1770,6 +1772,7 @@ export const registerFsRoutes = (app: Application, dependencies: FsRouteDependen
     os,
     normalizeDirectoryPath,
     resolveProjectDirectory,
+    releaseDirectoryLocations,
     managedRoots,
     chatsRoots,
   }));

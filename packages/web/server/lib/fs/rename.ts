@@ -1,12 +1,25 @@
 import { errorFields, hasBodyFields, isErrorObject, isOsPermissionError, isPathWithinRoot, isStringInput, resolveWorkspacePathFromContext, sendOsPermissionDenied } from './routes.js';
+import { trackDirectoryRemoval } from './directory-removal-hold.js';
 import { RenameBusyError, renameWithBusyRetry } from './rename-retry.js';
 import type { FsRouteDependencies } from './routes.js';
 import type { Request, Response } from '../shared/http-contracts.js';
 
+const releaseDirectoryLocationsBestEffort = async (
+  release: FsRouteDependencies['releaseDirectoryLocations'],
+  directory: string,
+): Promise<void> => {
+  if (!release) return;
+  try {
+    await release(directory);
+  } catch (error) {
+    console.warn(`Failed to release OpenCode locations under ${directory} before moving it:`, error instanceof Error ? error.message : String(error));
+  }
+};
+
 export const handleRenameRequest = async (
   req: Request,
   res: Response,
-  dependencies: Pick<FsRouteDependencies, 'fsPromises' | 'path' | 'os' | 'normalizeDirectoryPath' | 'resolveProjectDirectory'> & { managedRoots: string[]; chatsRoots: string[] },
+  dependencies: Pick<FsRouteDependencies, 'fsPromises' | 'path' | 'os' | 'normalizeDirectoryPath' | 'resolveProjectDirectory' | 'releaseDirectoryLocations'> & { managedRoots: string[]; chatsRoots: string[] },
 ): Promise<Response> => {
   const { oldPath, newPath } = hasBodyFields(req.body) ? req.body : {};
   if (!oldPath || !isStringInput(oldPath)) {
@@ -68,7 +81,24 @@ export const handleRenameRequest = async (
     if (destinationStats && (destinationStats.dev !== sourceStats.dev || destinationStats.ino !== sourceStats.ino)) {
       return res.status(409).json({ error: 'Destination path already exists', reason: 'already-exists' });
     }
-    await renameWithBusyRetry(dependencies.fsPromises.rename, resolvedOld.resolved, resolvedNew.resolved);
+
+    const isDirectoryMove = sourceStats.isDirectory();
+    const settleHold = isDirectoryMove ? await trackDirectoryRemoval(resolvedOld.resolved) : null;
+    try {
+      if (settleHold) await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, resolvedOld.resolved);
+      try {
+        await renameWithBusyRetry(dependencies.fsPromises.rename, resolvedOld.resolved, resolvedNew.resolved);
+      } catch (error) {
+        if (settleHold && dependencies.releaseDirectoryLocations && error instanceof RenameBusyError) {
+          await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, resolvedOld.resolved);
+          await renameWithBusyRetry(dependencies.fsPromises.rename, resolvedOld.resolved, resolvedNew.resolved);
+        } else {
+          throw error;
+        }
+      }
+    } finally {
+      settleHold?.();
+    }
     return res.json({ success: true, path: resolvedNew.resolved });
   } catch (error) {
     if (error instanceof RenameBusyError) return res.status(409).json({ error: 'Path is in use', reason: 'busy' });

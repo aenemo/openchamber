@@ -1,4 +1,4 @@
-import { registerFsRoutes } from '../fs/routes.js';
+import { registerFsRoutesWithMoveRelease } from '../fs/register-routes.js';
 import { createRipgrepResolver } from '../fs/ripgrep.js';
 import { registerEnvironmentRoutes } from '../environment/routes.js';
 import { registerQuotaRoutes } from '../quota/routes.js';
@@ -134,7 +134,7 @@ type FeatureRuntimeDependencies = Required<Pick<PluginRouteOptions, 'pluginSwitc
   trackerSessionStatus: Pick<ReturnType<typeof createTrackerSessionStatus>, 'forget'> | null;
 };
 
-type FsOptions = Parameters<typeof registerFsRoutes>[1];
+type FsOptions = Parameters<typeof registerFsRoutesWithMoveRelease>[1];
 type IconOptions = Parameters<typeof registerProjectIconRoutes>[1];
 type SessionOptions = Parameters<typeof registerOpenChamberSessionRoutes>[1];
 type GuestOptions = Parameters<typeof registerGuestRoutes>[1];
@@ -1007,7 +1007,7 @@ export const createFeatureRoutesRuntime = (dependencies: FeatureRuntimeDependenc
       },
     });
     const { resolveRipgrepBinary } = createRipgrepResolver({ fs, path, buildSearchPath: buildAugmentedPath });
-    registerFsRoutes(app, {
+    registerFsRoutesWithMoveRelease(app, {
       os,
       path,
       fsPromises,
@@ -1025,7 +1025,7 @@ export const createFeatureRoutesRuntime = (dependencies: FeatureRuntimeDependenc
       projectRealpath: (target) => new Promise((resolve, reject) => {
         fs.realpath(target, (error, resolved) => (error ? reject(error) : resolve(resolved)));
       }),
-    });
+    }, { buildOpenCodeUrl, getOpenCodeAuthHeaders });
     registerEnvironmentRoutes(app, { store: environmentStore, runtime: environmentRuntime, listProjects: listConfiguredProjects });
   };
 

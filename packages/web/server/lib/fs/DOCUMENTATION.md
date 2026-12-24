@@ -5,11 +5,13 @@ Own filesystem API behavior for the web server runtime, including workspace-boun
 
 ## Entrypoints and structure
 - `packages/web/server/lib/fs/routes.ts`: route registration and runtime-owned state for `/api/fs/*` endpoints.
+- `register-routes.ts` composes the feature runtime's fs registration with the OpenCode location disposer that directory moves evict.
 - `packages/web/server/lib/fs/search.ts`: fuzzy filesystem search for workspace supplements and project icon discovery.
 - `canonical-path.ts` resolves existing path aliases and missing descendants without creating folders. Filesystem authorization and chat-directory cleanup share it so a missing child cannot hide its existing ancestor's identity. Permission, symlink-loop and non-directory failures propagate.
 - `packages/web/server/lib/fs/content-search.ts`: find in files, run by ripgrep (`GET /api/fs/find-in-files`).
 - `packages/web/server/lib/fs/ripgrep.ts`: where the ripgrep binary comes from.
 - `folder-change-watch.ts` owns signal-driven fingerprint/settle scheduling for extension packages and custom themes. Each root has one watcher, one 30-second safety interval and at most one pending fast check. Its first fingerprint starts at creation; stop closes the watcher, cancels timers and suppresses in-flight results.
+- `directory-removal-hold.ts` owns the shared hold on directories being removed or moved on disk. `trackDirectoryRemoval` records the canonical directory until its returned release function runs, and `waitForDirectoryRemoval` waits for any hold covering the requested path or one of its descendants. The OpenCode proxy uses the git service's `waitForWorktreeRemoval`, which delegates here, so directory-scoped requests neither restart a location being evicted nor write into a folder while its move is in progress.
 
 ### Why folder change checks retain a safety interval
 
@@ -41,10 +43,13 @@ The interval reopens the watcher before checking, so Linux/Windows folder deleti
       destination is the source itself. The check runs before the rename, so
       a file created in between can still be replaced. Moving a folder into
       itself or into one of its subfolders returns `400`; a missing source
-      returns `404` with `reason: 'not-found'`. A rename that stays locked is
-      retried, then returns `409` with `reason: 'busy'` on a Windows
+      returns `404` with `reason: 'not-found'`. A renamed directory is held
+      through the move and its OpenCode locations are evicted before the
+      rename, so a location's MCP servers stop holding the folder on Windows;
+      a still-busy move evicts them once more and retries. A rename that stays
+      locked returns `409` with `reason: 'busy'` on a Windows
       `EBUSY`/`EPERM`/`EACCES` lock, with delays of 100/200/400/800ms and
-      five attempts total.
+      five attempts per pass.
      - `POST /api/fs/reveal`
      - `POST /api/fs/clone`
      - `POST /api/fs/exec`

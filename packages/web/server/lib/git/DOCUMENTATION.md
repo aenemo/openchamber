@@ -470,7 +470,9 @@ children have exited, and the location starts again within half a second when
 the open chat of that worktree reads its folder in reply to the stop.
 
 - From the release until the removal settles, `waitForWorktreeRemoval` holds
-  every request naming a folder inside the worktree. The OpenCode proxy awaits it
+  every request naming a folder inside the worktree. The hold set is shared
+  with `fs/directory-removal-hold.ts`, so a project folder move gets the same
+  protection while its directory is held. The OpenCode proxy awaits it
   for the directory in the query (`directory`, `location[directory]`) and in the
   header, decoded the way OpenCode decodes it, for at most 60 seconds. Once the
   folder is gone OpenCode answers those requests 404 without starting anything.

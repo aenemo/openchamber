@@ -632,7 +632,7 @@ describe('fs write', () => {
 });
 
 describe('fs rename', () => {
-  const registerRename = (fsPromises) => {
+  const registerRename = (fsPromises, extra = {}) => {
     const { app, getRoute } = createRouteRegistry();
     registerFsRoutes(app, {
       os: { homedir: () => '/home/user' },
@@ -648,13 +648,14 @@ describe('fs rename', () => {
       buildAugmentedPath: () => '/usr/bin',
       resolveGitBinaryForSpawn: () => 'git',
       openchamberUserConfigRoot: '/home/user/.config',
+      ...extra,
     });
     return getRoute('POST', '/api/fs/rename');
   };
   const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
   const busy = () => Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
   const freeDestinationStats = () => vi.fn(async (targetPath) => {
-    if (targetPath === '/repo/a.txt') return { dev: 1, ino: 10 };
+    if (targetPath === '/repo/a.txt') return { dev: 1, ino: 10, isDirectory: () => false };
     throw missing();
   });
 
@@ -686,10 +687,73 @@ describe('fs rename', () => {
     expect(fsPromises.rename).toHaveBeenCalledTimes(5);
   });
 
+  it('releases OpenCode locations under a moved directory before renaming it', async () => {
+    const calls = [];
+    const releaseDirectoryLocations = vi.fn(async (directory) => { calls.push(`release:${directory}`); });
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async () => { calls.push('rename'); }),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { releaseDirectoryLocations })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.body).toEqual({ success: true, path: '/repo/dst' });
+    expect(releaseDirectoryLocations).toHaveBeenCalledWith('/repo/src');
+    expect(calls).toEqual(['release:/repo/src', 'rename']);
+  });
+
+  it('releases the directory locations again and retries when a directory move stays busy', async () => {
+    const releaseDirectoryLocations = vi.fn(async () => {});
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn()
+        .mockRejectedValueOnce(busy())
+        .mockRejectedValueOnce(busy())
+        .mockRejectedValueOnce(busy())
+        .mockRejectedValueOnce(busy())
+        .mockRejectedValueOnce(busy())
+        .mockResolvedValue(undefined),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { releaseDirectoryLocations })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.body).toEqual({ success: true, path: '/repo/dst' });
+    expect(releaseDirectoryLocations).toHaveBeenCalledTimes(2);
+    expect(fsPromises.rename).toHaveBeenCalledTimes(6);
+  });
+
+  it('does not release directory locations for a file rename', async () => {
+    const releaseDirectoryLocations = vi.fn(async () => {});
+    const fsPromises = {
+      lstat: freeDestinationStats(),
+      rename: vi.fn(async () => undefined),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { releaseDirectoryLocations })(
+      { body: { oldPath: '/repo/a.txt', newPath: '/repo/b.txt' } },
+      res,
+    );
+
+    expect(res.body).toEqual({ success: true, path: '/repo/b.txt' });
+    expect(releaseDirectoryLocations).not.toHaveBeenCalled();
+  });
+
   it('renames when the destination is free', async () => {
     const fsPromises = {
       lstat: vi.fn(async (targetPath) => {
-        if (targetPath === '/repo/a.txt') return { dev: 1, ino: 10 };
+        if (targetPath === '/repo/a.txt') return { dev: 1, ino: 10, isDirectory: () => false };
         throw missing();
       }),
       rename: vi.fn(async () => undefined),
@@ -703,7 +767,7 @@ describe('fs rename', () => {
 
   it('returns a conflict instead of replacing an existing destination', async () => {
     const fsPromises = {
-      lstat: vi.fn(async (targetPath) => (targetPath === '/repo/a.txt' ? { dev: 1, ino: 10 } : { dev: 1, ino: 20 })),
+      lstat: vi.fn(async (targetPath) => (targetPath === '/repo/a.txt' ? { dev: 1, ino: 10, isDirectory: () => false } : { dev: 1, ino: 20, isDirectory: () => false })),
       rename: vi.fn(async () => undefined),
     };
     const res = createMockResponse();
@@ -716,7 +780,7 @@ describe('fs rename', () => {
 
   it('allows a case-only rename that resolves to the source itself', async () => {
     const fsPromises = {
-      lstat: vi.fn(async () => ({ dev: 1, ino: 10 })),
+      lstat: vi.fn(async () => ({ dev: 1, ino: 10, isDirectory: () => false })),
       rename: vi.fn(async () => undefined),
     };
     const res = createMockResponse();
@@ -2218,7 +2282,7 @@ describe('fs stat directory error handling', () => {
       await mkdir(path.join(directory, 'fs'));
       await mkdir(path.join(directory, 'git'));
       await mkdir(path.join(directory, 'shared'));
-      const helpers = ['routes', 'rename', 'rename-retry', 'canonical-path', 'byte-range', 'preview-bridge', 'workspace-file-names', 'content-search', 'search'];
+      const helpers = ['routes', 'rename', 'rename-retry', 'directory-removal-hold', 'canonical-path', 'byte-range', 'preview-bridge', 'workspace-file-names', 'content-search', 'search'];
       const require = createRequire(import.meta.url);
       const compiler = path.join(path.dirname(require.resolve('typescript/package.json')), 'bin/tsc');
       execFileSync(process.execPath, [
