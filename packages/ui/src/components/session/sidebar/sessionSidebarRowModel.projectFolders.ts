@@ -21,8 +21,6 @@ type ProjectFolderRowsHost = {
   args: {
     showOnlyMainWorkspace: boolean;
     singleProjectMode: boolean;
-    projectsCaption?: boolean | undefined;
-    projectsCaptionAtTop?: boolean | undefined;
     collapsedProjects: ReadonlySet<string>;
     collapsedActivities: ReadonlySet<string>;
     collapsedProjectFolders?: ReadonlyArray<string> | ReadonlySet<string> | undefined;
@@ -169,12 +167,6 @@ export const appendMaybeFolderedProjectSections = (
     ? folderedProjectSections(host, projectSections)
     : null;
   if (!foldered) return false;
-  const captioned = !caption.always
-    && (!host.args.projectsCaption
-      || host.args.singleProjectMode
-      || host.args.showOnlyMainWorkspace
-      || (host.rows.length === 0 && !host.args.projectsCaptionAtTop));
-  if (!captioned && appendProjectsCaption(host, caption)) return true;
   appendFolderedProjectSections(host, foldered.roots, foldered.sectionsByFolderId);
   return true;
 };

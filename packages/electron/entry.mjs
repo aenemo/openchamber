@@ -9,6 +9,7 @@ import { shouldIgnoreLoopbackConnectionLimit } from './startup-url-selection.mjs
 import { configureOpenChamberDataDir } from './desktop-data-dir.mjs';
 import { applyDevDataDirDefault } from './desktop-dev-data-dir.mjs';
 import { assignInjectedEnv } from '@openchamber/web/server/lib/injected-env.js';
+import { widenThreadPool } from '@openchamber/web/server/lib/directory-reachability/thread-pool.js';
 import {
   APP_USER_MODEL_ID,
   UI_PROTOCOL,
@@ -23,6 +24,7 @@ import {
 } from './early-startup.mjs';
 
 recordEarlyStartupMark('electron.entry');
+widenThreadPool();
 
 const versionBeforeRename = app.getVersion();
 app.setName(desktopVariant.appName);

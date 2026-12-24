@@ -1,4 +1,5 @@
-import { errorFields, hasBodyFields, isErrorObject, isOsPermissionError, isPathWithinRoot, isStringInput, resolveWorkspacePathFromContext, sendOsPermissionDenied } from './routes.js';
+import { errorFields, hasBodyFields, isErrorObject, isOsPermissionError, isStringInput, resolveWorkspacePathFromContext, sendOsPermissionDenied } from './routes.js';
+import { containedRenamePaths, isPathWithinRoot } from './workspace-target.js';
 import { trackDirectoryRemoval } from './directory-removal-hold.js';
 import { RenameBusyError, renameWithBusyRetry } from './rename-retry.js';
 import type { DirectorySessionMove } from '../openchamber-sessions/directory-relocation.js';
@@ -21,13 +22,14 @@ const renameDirectoryWithReleaseRetry = async (
   dependencies: Pick<FsRouteDependencies, 'fsPromises' | 'releaseDirectoryLocations'>,
   from: string,
   to: string,
+  releaseDirectory: string,
 ): Promise<void> => {
-  await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, from);
+  await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, releaseDirectory);
   try {
     await renameWithBusyRetry(dependencies.fsPromises.rename, from, to);
   } catch (error) {
     if (!dependencies.releaseDirectoryLocations || !(error instanceof RenameBusyError)) throw error;
-    await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, from);
+    await releaseDirectoryLocationsBestEffort(dependencies.releaseDirectoryLocations, releaseDirectory);
     await renameWithBusyRetry(dependencies.fsPromises.rename, from, to);
   }
 };
@@ -80,6 +82,17 @@ export const handleRenameRequest = async (
       return res.status(400).json({ error: 'Source and destination must share the same workspace root' });
     }
 
+    const renamePaths = await containedRenamePaths(resolvedOld, resolvedNew, {
+      fsPromises: dependencies.fsPromises,
+      path: dependencies.path,
+      os: dependencies.os,
+    });
+    if (!renamePaths) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+    const sourcePath = renamePaths.sourcePath;
+    const destinationPath = renamePaths.destinationPath;
+
     if (
       resolvedOld.resolved !== resolvedNew.resolved
       && isPathWithinRoot(resolvedNew.resolved, resolvedOld.resolved, dependencies.path, dependencies.os)
@@ -88,8 +101,8 @@ export const handleRenameRequest = async (
     }
 
     const [sourceStats, destinationStats] = await Promise.all([
-      dependencies.fsPromises.lstat(resolvedOld.resolved),
-      dependencies.fsPromises.lstat(resolvedNew.resolved).catch((error) => {
+      dependencies.fsPromises.lstat(sourcePath),
+      dependencies.fsPromises.lstat(destinationPath).catch((error) => {
         if (errorFields(error)?.code === 'ENOENT') return null;
         throw error;
       }),
@@ -100,7 +113,7 @@ export const handleRenameRequest = async (
 
     const isDirectoryMove = sourceStats.isDirectory();
     const relocation = isDirectoryMove ? dependencies.directorySessionRelocation : undefined;
-    const settleHold = isDirectoryMove ? await trackDirectoryRemoval(resolvedOld.resolved) : null;
+    const settleHold = isDirectoryMove ? await trackDirectoryRemoval(sourcePath) : null;
     try {
       let plannedMoves: DirectorySessionMove[] = [];
       if (relocation) {
@@ -113,9 +126,9 @@ export const handleRenameRequest = async (
       }
 
       if (settleHold) {
-        await renameDirectoryWithReleaseRetry(dependencies, resolvedOld.resolved, resolvedNew.resolved);
+        await renameDirectoryWithReleaseRetry(dependencies, sourcePath, destinationPath, resolvedOld.resolved);
       } else {
-        await renameWithBusyRetry(dependencies.fsPromises.rename, resolvedOld.resolved, resolvedNew.resolved);
+        await renameWithBusyRetry(dependencies.fsPromises.rename, sourcePath, destinationPath);
       }
 
       if (relocation && plannedMoves.length > 0) {
@@ -123,7 +136,7 @@ export const handleRenameRequest = async (
         if (applied.status === 'failed') {
           const moveFailure = applied.error.message || 'Failed to move project sessions';
           try {
-            await renameDirectoryWithReleaseRetry(dependencies, resolvedNew.resolved, resolvedOld.resolved);
+            await renameDirectoryWithReleaseRetry(dependencies, destinationPath, sourcePath, resolvedNew.resolved);
           } catch (folderRollbackError) {
             const rollbackMessage = folderRollbackError instanceof Error ? folderRollbackError.message : String(folderRollbackError);
             const message = `Failed to move project sessions (${moveFailure}) and could not restore the folder: ${rollbackMessage || 'rename failed'}`;
