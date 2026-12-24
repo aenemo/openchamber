@@ -201,6 +201,36 @@ test('a zone row prints its project name once there are several projects, and th
   }
 });
 
+test('a project in a project folder names its folder path and project even as the only project', async () => {
+  const projectRecord = {
+    id: 'project-foldered',
+    path: 'C:/AI-Coding/Client-5-Folder/testproject-client4',
+    label: 'testproject-client4',
+    folderId: 'folder-client-5',
+  };
+  const folders = [
+    { id: 'folder-clients', name: 'Clients', parentId: null, createdAt: 1, updatedAt: 1 },
+    { id: 'folder-client-5', name: 'Client-5-Folder', parentId: 'folder-clients', createdAt: 2, updatedAt: 2 },
+  ];
+  const secondLine = () => document.querySelector('div.h-4');
+  try {
+    await act(async () => useProjectsStore.setState({ projects: [projectRecord], projectFolders: folders }));
+    await act(async () => renderRow(false, true, {
+      project: { ...project, label: 'testproject-client4', folderId: 'folder-client-5' },
+      branchLabel: 'main',
+    }));
+    expect(secondLine()?.textContent).toBe('Clients / Client-5-Folder / testproject-client4·main');
+    expect(secondLine()?.querySelector('[aria-label="testproject-client4"]')).toBeNull();
+
+    // A single project outside every folder keeps the icon-only association.
+    await act(async () => useProjectsStore.setState({ projects: [{ ...projectRecord, folderId: null }], projectFolders: [] }));
+    await act(async () => renderRow(false, true, { project: { ...project, label: 'testproject-client4', folderId: null }, branchLabel: 'main' }));
+    expect(secondLine()?.textContent).toBe('main');
+  } finally {
+    await act(async () => useProjectsStore.setState({ projects: [], projectFolders: [] }));
+  }
+});
+
 test('the phone omits an empty line but keeps metadata and its expansion control', async () => {
   for (const [secondLine, chevron, visible] of [
     [null, null, false],

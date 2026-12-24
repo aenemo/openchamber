@@ -5,6 +5,7 @@ import { cn, formatDirectoryName } from '@/lib/utils';
 import { PROJECT_ICON_MAP, resolveProjectColor, ProjectIconImage } from '@/lib/projectMeta';
 import { useThemeSystem } from '@/contexts/useThemeSystem';
 import { useZoneProjectNames } from './useZoneProjectNames';
+import { useProjectFolderPath } from './useProjectFolderPath';
 import type { RowPlaceMark } from './rowPlace';
 import { MachineIcon } from '@/components/icon/MachineIcon';
 
@@ -17,6 +18,7 @@ export type TimelineRowProject = {
   id: string;
   label?: string | null;
   path?: string | null;
+  folderId?: string | null;
   icon?: string | null;
   color?: string | null;
   iconImage?: { mime: string; updatedAt: number; source: 'custom' | 'auto' } | null;
@@ -86,7 +88,9 @@ export const TimelineProjectIcon: React.FC<{ project: TimelineRowProject; label:
 const WHOLE_PROJECT_NAME_LENGTH = 8;
 
 export const TimelineProjectName: React.FC<{ project: TimelineRowProject; fallback?: string | null; separated: boolean }> = ({ project, fallback = null, separated }) => {
-  const name = project.label?.trim() || (project.path ? formatDirectoryName(project.path, null) : null) || fallback;
+  const folderPath = useProjectFolderPath(project.folderId);
+  const projectName = project.label?.trim() || (project.path ? formatDirectoryName(project.path, null) : null) || fallback;
+  const name = folderPath && projectName ? `${folderPath} / ${projectName}` : folderPath ?? projectName;
   if (!name) return null;
   return <>
     <span

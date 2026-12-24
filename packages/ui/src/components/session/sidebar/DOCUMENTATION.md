@@ -1446,10 +1446,11 @@ own row once the machine is reachable here, or on that machine.
   opens with a pen and names the branch its session will go to once that
   directory's git status is known. A draft without a project icon, branch or
   attachment mark uses one line.
-- In a zone, once the user has more than one project
-  (`useZoneProjectNames`), the project's name follows its icon on that line
-  (`TimelineProjectName`): `icon name · branch`. The dot stands only before
-  a session's branch, which has no icon of its own; a
+- In a zone, once the user has more than one project or a project is in a
+  project folder (`useZoneProjectNames`), the project's name follows its icon
+  on that line (`TimelineProjectName`): `icon name · branch`, with the folder
+  path before the name (`Clients / Client-5-Folder / testproject-client4`) when
+  the project is foldered. The dot stands only before a session's branch, which has no icon of its own; a
   worktree mark, a space's mark, a run's mark, a draft's pen and the phone's
   branch icon already set the name apart. The icon then drops its tooltip and
   accessible name, which would repeat the printed one. Sessions, runs,
@@ -1489,13 +1490,16 @@ one by its icon and first letters; the branch is the row's own and loses its
 telling part when cut. Names of 8 characters or fewer never shrink. The
 maintainer chose this over keeping the name whole (2026-11-12).
 
-### Why zone rows name the project only with several projects
+### Why zone rows name the project only with several projects or a project folder
 
-With one project the name would repeat on every row and tell nothing. It is
-tied to the number of projects in the app and not to what a zone holds, so a
-row's second line does not change as works of another project come and go.
-There is no setting for it. A project prefix in the title was rejected: it
-takes width from a title that already truncates.
+With one project outside a folder the name would repeat on every row and tell
+nothing. It is tied to the number of projects in the app and not to what a
+zone holds, so a row's second line does not change as works of another project
+come and go. A project filed in a project folder is named even when it is the
+only project, with its folder path before its name: the list by time draws no
+project headers, so that line is where the folder stays visible with the
+session. There is no setting for it. A project prefix in the title was
+rejected: it takes width from a title that already truncates.
 
 ### Why empty detailed lines collapse at the row
 
@@ -2232,7 +2236,9 @@ follows the pointer, and nothing makes room.
 
 Project folders nest projects only in the main Projects block: the row model
 draws a folder header above its member projects there, while single-project,
-main-workspace-only and search views stay flat. The folder order is the stored
+main-workspace-only and search views stay flat. The list by time draws no
+project headers, so its detailed zone rows lead each foldered project's name
+with its folder path instead (`TimelineProjectName`). The folder order is the stored
 array order with no separate order state, and membership is the entry's
 `folderId`; an entry pointing at a folder the settings no longer list reads
 as ungrouped, so a deleted folder cannot strand a project. A project dropped

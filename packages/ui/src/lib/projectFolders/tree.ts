@@ -84,6 +84,25 @@ export const projectFolderIdsInSubtree = (roots: readonly ProjectFolderNode[], r
   return ids;
 };
 
+export const projectFolderPathNames = (
+  folders: readonly ProjectFolder[],
+  folderId: string | null | undefined,
+): string[] => {
+  if (!folderId) return [];
+  const byId = new Map(folders.map((folder) => [folder.id, folder]));
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let currentId: string | null | undefined = folderId;
+  while (currentId && !seen.has(currentId)) {
+    seen.add(currentId);
+    const folder = byId.get(currentId);
+    if (!folder) break;
+    names.unshift(folder.name);
+    currentId = folder.parentId;
+  }
+  return names;
+};
+
 export const backfillTopLevelFolderColors = (
   folders: ProjectFolder[],
   projects: Pick<ProjectEntry, 'color'>[],

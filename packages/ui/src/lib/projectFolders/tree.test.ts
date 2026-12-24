@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { ProjectFolder } from './tree';
-import { buildProjectFolderTree, flattenProjectFolderTree, projectFolderIdsInSubtree } from './tree';
+import { buildProjectFolderTree, flattenProjectFolderTree, projectFolderIdsInSubtree, projectFolderPathNames } from './tree';
 
 const folder = (id: string, parentId: string | null = null): ProjectFolder => ({
   id, name: id, parentId, createdAt: 0, updatedAt: 0,
@@ -58,5 +58,21 @@ describe('projectFolderIdsInSubtree', () => {
     expect([...projectFolderIdsInSubtree(tree, 'a')].sort()).toEqual(['a', 'b', 'd']);
     expect([...projectFolderIdsInSubtree(tree, 'c')]).toEqual(['c']);
     expect([...projectFolderIdsInSubtree(tree, 'gone')]).toEqual([]);
+  });
+});
+
+describe('projectFolderPathNames', () => {
+  test('reads the folder path from the root down', () => {
+    const folders = [folder('clients'), folder('active', 'clients'), folder('infra', 'active')];
+
+    expect(projectFolderPathNames(folders, 'infra')).toEqual(['clients', 'active', 'infra']);
+    expect(projectFolderPathNames(folders, 'clients')).toEqual(['clients']);
+    expect(projectFolderPathNames(folders, null)).toEqual([]);
+    expect(projectFolderPathNames(folders, 'gone')).toEqual([]);
+  });
+
+  test('keeps the known part of an incomplete path and stops at cycles', () => {
+    expect(projectFolderPathNames([folder('child', 'gone')], 'child')).toEqual(['child']);
+    expect(projectFolderPathNames([folder('a', 'b'), folder('b', 'a')], 'a')).toEqual(['b', 'a']);
   });
 });
