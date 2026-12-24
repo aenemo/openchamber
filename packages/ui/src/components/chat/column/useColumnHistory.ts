@@ -1,14 +1,19 @@
 import React from 'react';
-import type { Message, Part } from '@/lib/opencode/model';
-import { keepCommandSubagentReports } from '@/lib/opencode/subagent-run';
+import type { ChatMessageEntry } from '../lib/turns/types';
+import { projectSubagentHistory } from '@/lib/opencode/subagent-run';
 import { dropReplyCommandRows } from '@/lib/opencode/reply-command';
 import { useSessionStartTimes, useSessionMessageLoader } from '@/sync/sync-context';
-import { useChatTimelineController } from '../hooks/useChatTimelineController';
+import { useChatTimelineController, type UseChatTimelineControllerResult } from '../hooks/useChatTimelineController';
 import type { MessageListHandle } from '../MessageList';
 
 const HISTORY_TRIM_DELAY_MS = 3000;
 
 type TimelineControllerArgs = Parameters<typeof useChatTimelineController>[0];
+
+export function projectColumnHistory(allMessages: ChatMessageEntry[], leadMessages: ChatMessageEntry[] | undefined, sessionStartTimes: ReadonlyMap<string, number>) {
+    const { messages, reports } = projectSubagentHistory(allMessages, (childID) => sessionStartTimes.get(childID));
+    return { viewportMessages: dropReplyCommandRows(leadMessages ?? messages), subagentHistory: reports };
+}
 
 export const useColumnHistory = ({
     active,
@@ -16,7 +21,8 @@ export const useColumnHistory = ({
     currentSessionKey,
     effectiveSessionDirectory,
     messageLoader,
-    sessionMessages,
+    allMessages,
+    leadMessages,
     historyMeta,
     sessionIsWorking,
     scrollRef,
@@ -36,7 +42,8 @@ export const useColumnHistory = ({
     currentSessionKey: string | null;
     effectiveSessionDirectory: string | undefined;
     messageLoader: ReturnType<typeof useSessionMessageLoader>;
-    sessionMessages: Array<{ info: Message; parts: Part[] }>;
+    allMessages: ChatMessageEntry[];
+    leadMessages: ChatMessageEntry[] | undefined;
     historyMeta: TimelineControllerArgs['historyMeta'];
     sessionIsWorking: boolean;
     scrollRef: React.RefObject<HTMLDivElement | null>;
@@ -49,12 +56,13 @@ export const useColumnHistory = ({
     showScrollButton: boolean;
     nearContentStart: boolean;
     activeTurnChangeRef: React.MutableRefObject<(turnId: string | null) => void>;
-    loadHistoryUntilMessageRef: React.MutableRefObject<(messageId: string, maxBatches: number) => Promise<boolean>>;
+    loadHistoryUntilMessageRef: React.MutableRefObject<UseChatTimelineControllerResult['loadHistoryUntilMessage']>;
 }) => {
     const sessionStartTimes = useSessionStartTimes(effectiveSessionDirectory);
-    const viewportMessages = React.useMemo(
-        () => dropReplyCommandRows(keepCommandSubagentReports(sessionMessages, (childSessionID) => sessionStartTimes.get(childSessionID))),
-        [sessionStartTimes, sessionMessages],
+    const conversation = leadMessages !== undefined;
+    const { viewportMessages, subagentHistory } = React.useMemo(
+        () => projectColumnHistory(allMessages, leadMessages, sessionStartTimes),
+        [allMessages, leadMessages, sessionStartTimes],
     );
 
     const timelineController = useChatTimelineController({
@@ -75,13 +83,13 @@ export const useColumnHistory = ({
     const isPinnedRef = React.useRef(isPinned);
     isPinnedRef.current = isPinned;
     React.useEffect(() => {
-        if (!active || !currentSessionId || !effectiveSessionDirectory) return;
+        if (!active || conversation || !currentSessionId || !effectiveSessionDirectory) return;
         const timer = window.setTimeout(() => {
             if (!isPinnedRef.current) return;
             messageLoader.trimHistory({ directory: effectiveSessionDirectory, sessionID: currentSessionId });
         }, HISTORY_TRIM_DELAY_MS);
         return () => window.clearTimeout(timer);
-    }, [active, currentSessionId, effectiveSessionDirectory, messageLoader, sessionIsWorking, newestTurnId]);
+    }, [active, conversation, currentSessionId, effectiveSessionDirectory, messageLoader, sessionIsWorking, newestTurnId]);
     React.useEffect(() => {
         if (isPinned || !currentSessionId || !effectiveSessionDirectory) return;
         return messageLoader.retainSessionHistory({ directory: effectiveSessionDirectory, sessionID: currentSessionId }, 'browsing');
@@ -98,7 +106,7 @@ export const useColumnHistory = ({
     }, [handleHistoryScroll, scrollNode]);
 
     const resumeToLatestInstant = React.useCallback(() => {
-        goToBottom('instant');
+        goToBottom('instant', { takeViewport: true });
     }, [goToBottom]);
 
     const showLoadOlderButton = timelineController.historySignals.canLoadEarlier && nearContentStart;
@@ -112,18 +120,19 @@ export const useColumnHistory = ({
         activeTurnChangeRef.current = timelineController.handleActiveTurnChange;
     }, [activeTurnChangeRef, timelineController.handleActiveTurnChange]);
     const controllerLoadHistoryUntilMessage = timelineController.loadHistoryUntilMessage;
-    loadHistoryUntilMessageRef.current = async (messageId, maxBatches) => {
+    loadHistoryUntilMessageRef.current = async (messageId, options) => {
         const release = currentSessionId && effectiveSessionDirectory
             ? messageLoader.retainSessionHistory({ directory: effectiveSessionDirectory, sessionID: currentSessionId }, 'browsing')
             : null;
         try {
-            return await controllerLoadHistoryUntilMessage(messageId, { maxBatches });
+            return await controllerLoadHistoryUntilMessage(messageId, options);
         } finally {
             release?.();
         }
     };
 
     return {
+        subagentHistory,
         timelineController,
         controllerLoadHistoryUntilMessage,
         resumeToLatestInstant,

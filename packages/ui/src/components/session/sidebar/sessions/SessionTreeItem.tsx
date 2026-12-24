@@ -2,16 +2,17 @@ import React from 'react';
 import { useI18n } from '@/lib/i18n';
 import { SessionNodeItem } from './SessionNodeItem';
 import type { SessionNodeItemProps } from './SessionNodeItem';
-import type { SessionNode } from '../types';
+import type { RowPlace, SessionNode } from '../types';
 import { listedChildren } from '../listedChildren';
 import type { SessionSidebarRenderContext } from '../sessionSidebarRowModel';
+import { isSameWorktreePin } from './sessionNodeItemMemo';
 import type { SessionNodeRenderExtras } from './sessionNodeItemUtils';
-import { useSessionActions, type DeleteSessionConfirmState } from './useSessionActions';
+import { useSessionActions } from './useSessionActions';
 import { collectParentIdDescendantIds } from './sessionSubtreeActions';
 import { useSessionFoldersStore } from '@/stores/useSessionFoldersStore';
 import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
 import { useUIStore } from '@/stores/useUIStore';
-import { SessionDeleteConfirmDialog } from '../shell/ConfirmDialogs';
+import { SessionDeleteConfirmDialog, type DeleteSessionConfirmState } from '../shell/ConfirmDialogs';
 import { streamPerfCount } from '@/stores/utils/streamDebug';
 import { sameMultiRunIdentity } from '@/lib/multirun/identity';
 import { normalizePath } from '../utils';
@@ -23,7 +24,7 @@ type Context = {
   ownerProjectId?: string | null;
   selectionScopeKey?: string | null;
   archivedBucket?: boolean;
-  secondaryMeta?: { projectLabel?: string | null; branchLabel?: string | null; inSpace?: boolean } | null;
+  secondaryMeta?: { projectLabel?: string | null; branchLabel?: string | null; machineName?: string | null; place?: RowPlace | null } | null;
   renderContext?: SessionSidebarRenderContext;
   detailed?: boolean;
   repeat?: boolean;
@@ -39,6 +40,7 @@ type SessionTreeItemRenderProps = Context & Pick<SessionNodeItemProps,
   | 'openSidebarMenuKey'
   | 'mobileVariant'
   | 'alwaysShowActions'
+  | 'worktreePin'
 > & {
   node: SessionNode;
   pinnedSessionIds: Set<string>;
@@ -57,8 +59,6 @@ export type SessionTreeItemProps = SessionTreeItemRenderProps & Pick<SessionNode
 > & {
   allowReselect: boolean;
   onSessionSelected?: (sessionId: string) => void;
-  deleteSessionConfirm: DeleteSessionConfirmState;
-  setDeleteSessionConfirm: (value: DeleteSessionConfirmState) => void;
   startFolderRename: (scopeKey: string, folder: { id: string; name: string }) => void;
   renderChildren?: boolean;
 };
@@ -69,6 +69,7 @@ function SessionTreeItemComponent({
   node,
   depth = 0,
   ownsWork = true,
+  worktreePin,
   groupDirectory,
   projectId,
   folderOwnerKey,
@@ -95,8 +96,6 @@ function SessionTreeItemComponent({
   setOpenSidebarMenuKey,
   allowReselect,
   onSessionSelected,
-  deleteSessionConfirm,
-  setDeleteSessionConfirm,
   startFolderRename,
   startSessionWorktreeMenuLoad,
   mobileVariant,
@@ -105,6 +104,7 @@ function SessionTreeItemComponent({
 }: SessionTreeItemProps): React.ReactNode {
   streamPerfCount('ui.sidebar_tree_item.render');
   const { t } = useI18n();
+  const [deleteSessionConfirm, setDeleteSessionConfirm] = React.useState<DeleteSessionConfirmState>(null);
   const effectiveRowKey = rowKey ?? `${renderContext}:${archivedBucket ? 'archived' : 'active'}:${node.session.id}`;
   const createFolder = useSessionFoldersStore((state) => state.createFolder);
   const toggleFolderCollapse = useSessionFoldersStore((state) => state.toggleFolderCollapse);
@@ -175,6 +175,7 @@ function SessionTreeItemComponent({
       node={node}
       depth={depth}
       ownsWork={ownsWork}
+      worktreePin={worktreePin}
       groupDirectory={groupDirectory}
       projectId={projectId}
       folderOwnerKey={folderOwnerKey}
@@ -210,8 +211,6 @@ function SessionTreeItemComponent({
            setOpenSidebarMenuKey={setOpenSidebarMenuKey}
            allowReselect={allowReselect}
            onSessionSelected={onSessionSelected}
-           deleteSessionConfirm={deleteSessionConfirm}
-           setDeleteSessionConfirm={setDeleteSessionConfirm}
             startFolderRename={startFolderRename}
             startSessionWorktreeMenuLoad={startSessionWorktreeMenuLoad}
            mobileVariant={mobileVariant}
@@ -226,7 +225,7 @@ function SessionTreeItemComponent({
         />
       )) : null}
     </SessionNodeItem>
-    {deleteSessionConfirm?.session.id === node.session.id ? <SessionDeleteConfirmDialog
+    {deleteSessionConfirm ? <SessionDeleteConfirmDialog
       value={deleteSessionConfirm}
       setValue={setDeleteSessionConfirm}
       showDeletionDialog={showDeletionDialog}
@@ -259,16 +258,18 @@ const areSessionTreeItemPropsEqual = (prev: SessionTreeItemProps, next: SessionT
   if ((prev.renderExtras?.subtreeContainsEditing?.has(id) ?? false) !== (next.renderExtras?.subtreeContainsEditing?.has(id) ?? false)) return false;
   if ((prev.secondaryMeta?.projectLabel ?? null) !== (next.secondaryMeta?.projectLabel ?? null)) return false;
   if ((prev.secondaryMeta?.branchLabel ?? null) !== (next.secondaryMeta?.branchLabel ?? null)) return false;
-  if ((prev.secondaryMeta?.inSpace ?? false) !== (next.secondaryMeta?.inSpace ?? false)) return false;
+  if ((prev.secondaryMeta?.machineName ?? null) !== (next.secondaryMeta?.machineName ?? null)) return false;
+  if ((prev.secondaryMeta?.place ?? null) !== (next.secondaryMeta?.place ?? null)) return false;
+  if (!isSameWorktreePin(prev.worktreePin, next.worktreePin)) return false;
   const scalarKeys = [
     'depth', 'ownsWork', 'groupDirectory', 'projectId', 'folderOwnerKey', 'ownerProjectId', 'selectionScopeKey', 'archivedBucket',
     'renderContext', 'detailed', 'repeat', 'rowKey', 'dragKey', 'renderChildren',
     'editingId', 'editingRowKey', 'editTitle', 'openSidebarMenuKey',
     'mobileVariant', 'alwaysShowActions', 'allowReselect',
-    'pinnedSessionIds', 'expandedParents', 'deleteSessionConfirm',
+    'pinnedSessionIds', 'expandedParents',
     'setEditingId', 'setEditingRowKey', 'setEditTitle', 'toggleParent', 'setOpenSidebarMenuKey',
     'startSessionWorktreeMenuLoad', 'onSessionSelected',
-    'setDeleteSessionConfirm', 'startFolderRename',
+    'startFolderRename',
   ] as const;
   for (const key of scalarKeys) {
     if (prev[key] !== next[key]) return false;

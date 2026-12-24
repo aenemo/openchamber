@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { DictationClient, type DictationClientMessage, type DictationServerMessage } from '@/lib/dictation/dictation-client';
 import type { RelayTunnelWebSocket } from '@/lib/relay/tunnel-client';
 import { useConfigStore } from '@/stores/useConfigStore';
+import { useI18nStore } from '@/lib/i18n';
 import { applySettingsToStores } from '@/lib/settings/registry';
 import { getRuntimeApiBaseUrl, getRuntimeKey, switchRuntimeEndpoint } from '@/lib/runtime-switch';
 import { setTranscriptionPrompt } from '@/stores/useTranscriptionPromptStore';
@@ -68,10 +69,12 @@ const restoreGlobal = (key: 'window' | 'document', descriptor: PropertyDescripto
 describe('getDictationStartOptions', () => {
     const original = {
         sttProvider: useConfigStore.getState().sttProvider,
+        sttOpencodeModel: useConfigStore.getState().sttOpencodeModel,
         sttServerUrl: useConfigStore.getState().sttServerUrl,
         sttModel: useConfigStore.getState().sttModel,
         sttLanguage: useConfigStore.getState().sttLanguage,
         sttEndpointPath: useConfigStore.getState().sttEndpointPath,
+        sttKeyProvider: useConfigStore.getState().sttKeyProvider,
     };
 
     afterEach(() => {
@@ -97,6 +100,37 @@ describe('getDictationStartOptions', () => {
                 endpointPath: '/speech_to_text',
             },
         });
+    });
+
+    test('asks for the chosen OpenCode model with the language and prompt', () => {
+        useConfigStore.setState({ sttProvider: 'opencode', sttOpencodeModel: 'openai/gpt-4o-transcribe', sttLanguage: 'uk' });
+        setTranscriptionPrompt('OpenChamber');
+        expect(getDictationStartOptions()).toEqual({
+            provider: 'opencode',
+            language: 'uk',
+            opencode: { model: 'openai/gpt-4o-transcribe', prompt: 'OpenChamber' },
+        });
+    });
+
+    test('passes the key provider the user chose, even none, and nothing before they chose', () => {
+        const options = () => getDictationStartOptions().openaiCompatible;
+        useConfigStore.setState({
+            sttProvider: 'openai-compatible',
+            sttServerUrl: 'http://127.0.0.1:9/v1',
+            sttModel: 'whisper-1',
+            sttEndpointPath: '',
+            sttKeyProvider: undefined,
+        });
+        expect(JSON.stringify(options())).not.toContain('keyProvider');
+
+        useConfigStore.setState({ sttKeyProvider: 'gateway' });
+        expect(options()?.keyProvider).toBe('gateway');
+
+        useConfigStore.setState({ sttKeyProvider: '' });
+        expect(JSON.stringify(options())).toContain('"keyProvider":""');
+
+        useConfigStore.setState({ sttProvider: 'local' });
+        expect(JSON.stringify(getDictationStartOptions())).not.toContain('keyProvider');
     });
 
     test('leaves the path out when the setting is empty', () => {
@@ -330,6 +364,34 @@ describe('useDictation stream errors', () => {
         });
         expect(latest?.status).toBe('recording');
         expect(socket.sent.filter((message) => message.type === 'start').length).toBe(2);
+    });
+
+    test('an unreadable OpenCode response names the model that was used, in the user\'s language', async () => {
+        const { sttProvider, sttOpencodeModel } = useConfigStore.getState();
+        useConfigStore.setState({ sttProvider: 'opencode', sttOpencodeModel: 'openrouter/openai/whisper-1' });
+        await useI18nStore.getState().setLocale('uk');
+        try {
+            client = new DictationClient(async () => {
+                queueMicrotask(() => queueMicrotask(() => socket.emit({ type: 'ready', opencodeVoice: true })));
+                return socket;
+            });
+            await client.ensureConnected();
+            await mount();
+            await act(async () => { await latest?.startDictation(); });
+            await act(async () => speakOneSecond());
+            useConfigStore.setState({ sttOpencodeModel: 'openai/other' });
+            const dictationId = socket.sent.find((message) => message.type === 'start')?.dictationId;
+            await act(async () => socket.emit({
+                type: 'error', dictationId, error: 'server text', retryable: true, reasonCode: 'provider_response_unreadable',
+            }));
+            const message = 'OpenCode не зміг прочитати відповідь від openrouter/openai/whisper-1. Спробуйте ще раз або виберіть іншу модель у Налаштування → Голос.';
+            expect(latest?.status).toBe('failed');
+            expect(latest?.error).toBe(message);
+            expect(errors.map((error) => error.message)).toEqual([message]);
+        } finally {
+            useConfigStore.setState({ sttProvider, sttOpencodeModel });
+            await useI18nStore.getState().setLocale('en');
+        }
     });
 
     test('an error frame during the upload is reported once', async () => {

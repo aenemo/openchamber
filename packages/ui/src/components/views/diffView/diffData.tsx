@@ -13,6 +13,20 @@ export const isNewStatusFile = (file: GitStatus['files'][number]): boolean => {
     return index === 'A' || workingDir === 'A' || index === '?' || workingDir === '?';
 };
 
+export function toWorkingFileEntry(
+    file: GitStatus['files'][number],
+    statsScope: 'staged' | 'working',
+    diffStats: GitStatus['diffStats'],
+): FileEntry {
+    const stats = diffStats?.[statsScope]?.[file.path];
+    return {
+        ...file,
+        insertions: stats?.insertions ?? 0,
+        deletions: stats?.deletions ?? 0,
+        isNew: isNewStatusFile(file),
+    };
+}
+
 export const isStagedStatusFile = (file: GitStatus['files'][number]): boolean => {
     const indexCode = file.index?.trim();
     return Boolean(indexCode && indexCode !== '?');
@@ -20,11 +34,11 @@ export const isStagedStatusFile = (file: GitStatus['files'][number]): boolean =>
 
 export const isWorkingStatusFile = (file: GitStatus['files'][number]): boolean => {
     const workingCode = file.working_dir?.trim();
-    return Boolean(workingCode) || file.index === '?';
+    return Boolean(workingCode) || file.index?.trim() === '?';
 };
 
 export const toAbsolutePath = (directory: string, filePath: string): string => {
-    return toAbsoluteFilePath(directory, filePath);
+    return toAbsoluteFilePath(directory, filePath, { preserveWhitespace: true });
 };
 
 export const getFirstChangedModifiedLine = (original: string, modified: string): number => {
@@ -62,6 +76,18 @@ export const createTextDiffDataFromPatch = (filePath: string, patch: string, con
         contextMode,
     };
 };
+
+export const keepSameDiff = (shown: DiffData | null, next: DiffData): DiffData => (
+    shown !== null
+    && shown.contextMode === next.contextMode
+    && Boolean(shown.isBinary) === Boolean(next.isBinary)
+    && shown.patch === next.patch
+    && shown.original === next.original
+    && shown.modified === next.modified
+    && JSON.stringify(shown.submodule ?? null) === JSON.stringify(next.submodule ?? null)
+        ? shown
+        : next
+);
 
 export const LARGE_PATCH_CHARS = 1_000_000;
 
@@ -128,6 +154,12 @@ export const diffDataToFileDiff = (
     if (data.fileDiff) return data.fileDiff;
     if (!data.original && !data.modified) return null;
     return parseDiffFromFile({ name: filePath, contents: data.original }, { name: filePath, contents: data.modified });
+};
+
+export const findDataToFileDiff = (filePath: string, data: DiffData): FileDiffMetadata | null => {
+    if (data.isBinary || data.submodule) return null;
+    if (data.contextMode === 'full' && data.patch) return fileDiffFromPatch(filePath, data.patch);
+    return diffDataToFileDiff(filePath, data);
 };
 
 const findPayloadIds = new WeakMap<ComparisonDiffResult | DiffData, number>();

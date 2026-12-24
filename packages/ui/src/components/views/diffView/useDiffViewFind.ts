@@ -8,7 +8,7 @@ import { useDiffFindSurface } from '../diffFind/useDiffFindSurface';
 import { createFindDiffBatchReader } from '../diffFind/findDiffBatch';
 import type { FileEntry, DiffFindReveal, DiffScope, DiffData, ComparisonDiffResult } from './types';
 import {
-    isStagedStatusFile, isWorkingStatusFile, toAbsolutePath, createTextDiffDataFromPatch, diffDataToFileDiff,
+    isStagedStatusFile, isWorkingStatusFile, toAbsolutePath, createTextDiffDataFromPatch, diffDataToFileDiff, findDataToFileDiff,
     comparisonResultDiffData, findPayloadRevision, isFindRevealFor, toNestedFileEntries,
 } from './diffData';
 import { FULL_CONTEXT_DIFF_LINES, DEFAULT_CONTEXT_DIFF_LINES } from './diffContextLines';
@@ -41,6 +41,7 @@ interface DiffViewFindOptions {
     visible: boolean;
     comparisonKey?: string | null;
     findKeyOf?: (file: FileEntry) => string;
+    directoryOf?: (findKey: string) => string | undefined;
 }
 
 const pathAsFindKey = (file: FileEntry) => file.path;
@@ -49,7 +50,7 @@ export function useDiffViewFind({
     effectiveDirectory, git, diffHideWhitespace, getFileStaged, activeDiffScope, lastTurnDiffData, comparisonDiffData,
     loadFullComparisonDiff, fetchComparisonDiffEntry, getLayoutForFile, changedFiles, workingTreeRevision,
     fileDiffRefreshNonce, isTreeMode, displayFile, setDisplayFile, setDisplayFileStaged, expandStackedFile, scrollToFile,
-    cancelScrollHold, visible, diffRootRef, comparisonKey, comparisonRangeKey, comparisonPathRevisions, findKeyOf = pathAsFindKey,
+    cancelScrollHold, visible, diffRootRef, comparisonKey, comparisonRangeKey, comparisonPathRevisions, findKeyOf = pathAsFindKey, directoryOf,
 }: DiffViewFindOptions) {
     const filesByKey = React.useMemo(
         () => new Map(changedFiles.map((file) => [findKeyOf(file), file])),
@@ -72,8 +73,9 @@ export function useDiffViewFind({
         layout: DiffFindLayout,
         revision: string,
     ): Promise<DiffFindNestedSources | null> => {
-        if (!effectiveDirectory) return null;
-        const nestedDirectory = toAbsolutePath(effectiveDirectory, rowPath);
+        const rowDirectory = directoryOf?.(rowKey) ?? effectiveDirectory;
+        if (!rowDirectory) return null;
+        const nestedDirectory = toAbsolutePath(rowDirectory, rowPath);
         const status = await git.getGitStatus(nestedDirectory, { fresh: true });
         return {
             nestedSources: toNestedFileEntries(status).map((nestedFile) => ({
@@ -90,7 +92,7 @@ export function useDiffViewFind({
                 },
             })),
         };
-    }, [diffHideWhitespace, effectiveDirectory, git]);
+    }, [diffHideWhitespace, directoryOf, effectiveDirectory, git]);
 
     const [readFindDiffBatch] = React.useState(createFindDiffBatchReader);
     const diffFindSourcesRef = React.useRef<readonly DiffFindSource[]>([]);
@@ -104,6 +106,7 @@ export function useDiffViewFind({
         if (!git.getGitDiffs) return Promise.resolve(null);
         const peers = diffFindSourcesRef.current
             .filter((source) => !hasFileVersionsDiff(source.filePath)
+                && (directoryOf?.(source.filePath) ?? effectiveDirectory) === directory
                 && getFileStaged(source.filePath) === staged
                 && findFullContextFiles.has(source.filePath) === fullContext)
             .map((source) => ({ filePath: filesByKey.get(source.filePath)?.path ?? source.filePath, revision: source.revision ?? '' }));
@@ -116,7 +119,7 @@ export function useDiffViewFind({
             peers,
             getGitDiffs: (target, options) => git.getGitDiffs?.(target, options) ?? Promise.resolve([]),
         });
-    }, [filesByKey, findFullContextFiles, getFileStaged, git, readFindDiffBatch]);
+    }, [directoryOf, effectiveDirectory, filesByKey, findFullContextFiles, getFileStaged, git, readFindDiffBatch]);
 
     const loadFileDiffForFind = React.useCallback(async (
         file: FileEntry,
@@ -138,9 +141,10 @@ export function useDiffViewFind({
                 : await fetchComparisonDiffEntry(filePath);
             const data = comparisonResultDiffData(filePath, result);
             if (!data) throw new Error(result.status === 'error' ? result.message : 'Diff not loaded');
-            return resolveFindDiff(diffDataToFileDiff(filePath, data), diffHideWhitespace);
+            return resolveFindDiff(findDataToFileDiff(filePath, data), diffHideWhitespace, fullContext);
         }
-        if (!effectiveDirectory || hasFileVersionsDiff(filePath)) return null;
+        const directory = directoryOf?.(findKey) ?? effectiveDirectory;
+        if (!directory || hasFileVersionsDiff(filePath)) return null;
         if (!git.getGitDiff) return null;
         const getGitDiff = git.getGitDiff;
         const staged = getFileStaged(findKey);
@@ -148,19 +152,19 @@ export function useDiffViewFind({
         const previousPath = file.previousPath;
         let response: Awaited<ReturnType<typeof getGitDiff>>;
         try {
-            const batched = previousPath ? null : await readBatchedDiffForFind(effectiveDirectory, filePath, revision, staged, fullContext);
+            const batched = previousPath ? null : await readBatchedDiffForFind(directory, filePath, revision, staged, fullContext);
             if (batched && !batched.ok && batched.reason) throw new GitPathUnavailableError(batched.error, batched.reason);
             response = batched?.ok
                 ? batched.diff
-                : await getGitDiff(effectiveDirectory, { path: filePath, staged, contextLines, previousPath });
+                : await getGitDiff(directory, { path: filePath, staged, contextLines, previousPath });
         } catch (error) {
             if (!(error instanceof GitPathUnavailableError)) throw error;
             if (error.reason === 'nested_repository') return readNestedRepositoryForFind(findKey, filePath, getLayoutForFile(file), revision);
             return null;
         }
         const next = { ...createTextDiffDataFromPatch(filePath, response.diff, fullContext ? 'full' : 'patch'), submodule: response.submodule };
-        return resolveFindDiff(diffDataToFileDiff(filePath, next), diffHideWhitespace);
-    }, [activeDiffScope, comparisonDiffData, diffHideWhitespace, effectiveDirectory, fetchComparisonDiffEntry, findFullContextFiles, findKeyOf, getFileStaged, getLayoutForFile, git, lastTurnDiffData, loadFullComparisonDiff, readBatchedDiffForFind, readNestedRepositoryForFind]);
+        return resolveFindDiff(findDataToFileDiff(filePath, next), diffHideWhitespace, fullContext);
+    }, [activeDiffScope, comparisonDiffData, diffHideWhitespace, directoryOf, effectiveDirectory, fetchComparisonDiffEntry, findFullContextFiles, findKeyOf, getFileStaged, getLayoutForFile, git, lastTurnDiffData, loadFullComparisonDiff, readBatchedDiffForFind, readNestedRepositoryForFind]);
 
     const loadFileDiffForFindRef = React.useRef(loadFileDiffForFind);
     loadFileDiffForFindRef.current = loadFileDiffForFind;
@@ -179,7 +183,7 @@ export function useDiffViewFind({
                 : findTurnEntries
                     ? findPayloadRevision(findTurnEntries.get(file.path))
                     : findUsesLocalRead
-                        ? `${getFileStaged(findKey) ? 'staged' : 'unstaged'}:${workingTreeRevision + (fileDiffRefreshNonce.get(file.path) ?? 0)}:${file.index}${file.working_dir}:${file.insertions}:${file.deletions}`
+                        ? `${getFileStaged(findKey) ? 'staged' : 'unstaged'}:${workingTreeRevision + (fileDiffRefreshNonce.get(findKey) ?? fileDiffRefreshNonce.get(file.path) ?? 0)}:${file.index}${file.working_dir}:${file.insertions}:${file.deletions}`
                         : 'local';
             const revision = `${diffHideWhitespace ? 'hide' : 'show'}|${findFullContextFiles.has(findKey) ? 'full' : 'patch'}|${content}`;
             return {

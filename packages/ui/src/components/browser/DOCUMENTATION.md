@@ -17,9 +17,20 @@ This module owns the rendered browser panel, its navigation lifecycle, agent-act
 - Only the current annotation run changes panel state or attaches its result. Cancellation also reaches an overlay still starting, and leaving the tab clears overlays and live style overrides.
 - Annotation dictation belongs to the field recordings (`components/dictation`). Closing the panel finishes it into the overlay, which keeps its page while hidden. A page that navigates or a closed tab finishes it too, and since its comment box is gone, the text becomes an annotation without marks in the chat the annotation was for; with no chat it stays in a notice with Copy. Only the user's own Escape or Annotate toggle discards it. Delivery is confirmed by the overlay, so text sent to a settled one is kept as well. The text has one owner: the overlay takes it and ends the recording in one step, and its reply says whether an Attach was queued. A queued Attach owns the text, and a closing window waits for it, because it carries the marks; only when it did not happen, or when a window closes with no Attach queued, does the text go to the chat by itself. Transcript delivery precedes the idle-state message; a failed recording leaves a waiting submit unsent for review. Model-download status appears in the overlay while recording continues.
 - A frame annotation captures only the visible area clipped by the window and scrolling ancestors, after overlay teardown and repaint. Hosts without desktop capture attach the annotation without an image.
+- A rendered page in a pinned chat attaches its comment and screenshot to that column's composer and returns focus there. The main chat and standalone panels use the published main composer address, including its expanded `/btw` fork.
+- A sign-in request the shell forwards for a tab's page shows as a form over that tab's page, one at a time, and the page waits for its answer. A navigation the page commits cancels the requests still open, because the page went on without them; closing the tab cancels them too.
+- A certificate warning belongs to the webview with the pending load. It takes focus on Cancel when shown in the active tab. Trust requires 500 ms of tab visibility and window focus. Stopping the load or starting a new cross-document main-frame navigation dismisses the warning. Electron main owns certificate decisions; display-only iframe runtimes have no prompt.
 - Iframe tunnel resolutions are generation-scoped. A later navigation, return to discovery or teardown invalidates an older resolution so it cannot replace the selected page.
 
 ## Decisions
+
+### Why a pinned chat's annotation reads the column's comment-composer scope
+
+A pinned column never publishes its composer address (`useComposerInlineContext` skips it), so the published address always belongs to the main chat or its `/btw` fork. A rendered page in a pinned chat therefore reads the scope its column's comment composer registers, at attach time, and builds the screenshot's draft identity from the same runtime, directory and session the pinned composer uses. A read-only pinned chat has no composer, so it has no scope and the annotation is refused before the overlay starts.
+
+### Why the sign-in form covers the tab and not the window
+
+A page in a background tab or an agent's tab can ask for a password while the user works elsewhere. A window-wide dialog would block the app for a page the user is not looking at, so the form sits over its own tab's page, as a browser's prompt sits over its tab, and waits there until the user opens the tab.
 
 ### Why the iframe exposes fewer controls than the webview
 
@@ -41,6 +52,10 @@ Lazy chunks can replace a splash after loading completes, so agent answers wait 
 
 Hidden, clipped and off-window webviews can lack a composited surface and fail capture with `UnknownVizError`. A fixed, transparent stage inside the window provides a drawable surface without moving the node, which would reload its webview; input additionally enables pointer events underneath app content so cross-origin presses reach the page without exposing it to the user's pointer.
 
+### Why macOS fixed viewport screenshots hold the last preview frame
+
+A fitted preset can shrink the guest raster before capture on macOS. There, a visible fixed viewport holds a decoded frame at the live fitted scale while Chromium draws the guest at native scale and captures the full viewport. The capture override and the preview scale are separate properties, so a resize updates the visible frame without changing capture scale. The frame stays until the guest redraws at the current fit. Windows uses the regular fitted capture: unscaling can clip or repeat viewport edges even when the JPEG dimensions are correct. Other platforms retain the regular path as well. Switching viewport or closing the guest aborts the capture; fixed viewport captures also abort when their tab is shown or hidden, since the original stage setup no longer applies. An aborted capture cannot return a late JPEG.
+
 ### Why frame waits distinguish a stopped compositor from a busy thread
 
 Capture and real input require 2 drawn frames. A timely interval with no frames reports that drawing is unavailable; partial frame progress or a late timer restarts the wait because either can occur while the app is still drawing.
@@ -49,7 +64,7 @@ Capture and real input require 2 drawn frames. A timely interval with no frames 
 
 Focus emulation keeps page pickers and clipboard operations working while the user types in the app. If emulation is unavailable, real focus is held only during input and released before navigation waits; focus the user already placed in the page, or deliberately moves during the action, remains theirs.
 
-`browser.type` and `browser.press` are the exception: they always hold real focus on the page, in a hidden tab too, because Chromium sends keyboard input to the focused widget even under emulation, so emulated focus let typed text land in the chat composer. The hold starts once the input stage is drawn and ends when the action finishes or its deadline passes, then focus returns to where the user had it when the hold started; keys the user types meanwhile go to the page. A window has one keyboard focus, so keyboard actions in different tabs of one window take turns: the next one takes focus only after the previous one released it, and an action whose deadline passed while it waited never takes it. The rejected alternative is keeping emulation for keyboard actions, which reports success while the text goes elsewhere. This stays until the browser moves to its own `WebContentsView`.
+`browser.type` and `browser.press` are the exception: they always hold real focus on the page, in a hidden tab too, because Chromium sends keyboard input to the focused widget even under emulation, so emulated focus let typed text land in the chat composer. The hold starts once the input stage is drawn and ends when the action finishes or its deadline passes, then focus returns to where the user had it when the hold started; keys the user types meanwhile go to the page. The shell sends each key only while the page still holds the window's focus, whether or not the app window is the active one, so typing works while the user is in another app and stops once focus moves to the composer. A window has one keyboard focus, so keyboard actions in different tabs of one window take turns: the next one takes focus only after the previous one released it, and an action whose deadline passed while it waited never takes it. The rejected alternative is keeping emulation for keyboard actions, which reports success while the text goes elsewhere. This stays until the browser moves to its own `WebContentsView`.
 
 ### Why keyboard input carries one deadline
 

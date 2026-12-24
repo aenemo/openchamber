@@ -3,6 +3,7 @@ import { parseSubmoduleManifest } from './submodule-discovery.js';
 import { normalizeDiscoveryEndpoint, resolveGitRelativeEndpoint } from './discovery-endpoint.js';
 import { isRelativeCheckoutPath } from './network-operation-registry.js';
 import type { CheckoutHydrationFailure, HydrationFailure } from './network-execution-contracts.js';
+import type { HydrationInspection, HydrationTransfer } from './network-plan-contracts.js';
 
 type HydrationErrorFields = {
   code?: unknown;
@@ -65,6 +66,20 @@ export function hydrationError(cause: unknown): HydrationFailure {
   return { status: 'failed', error: { code: 'TRANSPORT_FAILED', message: 'Checkout hydration failed' } };
 }
 
+export async function withHydrationCleanup(work: () => Promise<void>, cleanup: () => Promise<void>): Promise<void> {
+  let interrupted = false;
+  try {
+    await work();
+  } catch (error) {
+    interrupted = hydrationError(error).status === 'cancelled';
+    throw error;
+  } finally {
+    await cleanup().catch((error) => {
+      if (!interrupted) throw error;
+    });
+  }
+}
+
 export function hydrationFailure(cause: unknown): CheckoutHydrationFailure {
   const error = hasErrorFields(cause) ? cause : undefined;
   const submodule = error?.code === 'INVALID_SUBMODULE_MANIFEST' && error.submodulePath !== undefined;
@@ -82,4 +97,16 @@ export async function inspectForHydrationPlan<Input, Inspection extends { headSh
     if (!preparedHydrationFailure.submodules.length) throw error;
     return { inspection: { headSha: expectedHeadSha, requirements: [], transfers: [], sourceRequired: false }, preparedHydrationFailure };
   }
+}
+
+export function withDerivedFromRemote<Target extends object>(target: Target, derivedFromRemote: string | undefined): Target & { derivedFromRemote?: string } {
+  if (!derivedFromRemote) return target;
+  return Object.assign(target, { derivedFromRemote });
+}
+
+export function checkoutAuxiliaryOf(inspection: HydrationInspection, kind: HydrationTransfer['kind'], path: string) {
+  const requirement = inspection.requirements.find((entry) => entry.kind === kind && entry.path === path);
+  const transfer = inspection.transfers.find((entry) => entry.kind === kind && entry.path === path);
+  if (!requirement || !transfer) return requirement ?? null;
+  return withDerivedFromRemote({ ...requirement, rawEndpoint: transfer.rawEndpoint }, transfer.derivedFromRemote);
 }

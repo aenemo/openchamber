@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { FileTextEncoding } from './files-api';
 
 export type FilesystemErrorReason =
   | 'os-permission'
@@ -9,19 +10,41 @@ export type FilesystemErrorReason =
   | 'outside-workspace'
   | 'invalid-response'
   | 'busy'
+  | 'unencodable'
+  | 'unknown-encoding'
+  | 'encoding-changed'
+  | 'interrupted'
+  | 'no-space'
+  | 'unsupported'
   | 'unknown';
 
 export class FilesystemError extends Error {
   readonly reason: FilesystemErrorReason;
   readonly status?: number;
   readonly maxBytes?: number;
+  readonly character?: string;
+  readonly encoding?: FileTextEncoding;
+  readonly receivedBytes?: number;
+  readonly totalBytes?: number | null;
 
-  constructor(message: string, options: { reason?: FilesystemErrorReason; status?: number; maxBytes?: number } = {}) {
+  constructor(message: string, options: {
+    reason?: FilesystemErrorReason;
+    status?: number;
+    maxBytes?: number;
+    character?: string;
+    encoding?: FileTextEncoding;
+    receivedBytes?: number;
+    totalBytes?: number | null;
+  } = {}) {
     super(message);
     this.name = 'FilesystemError';
     this.reason = options.reason ?? 'unknown';
     this.status = options.status;
     this.maxBytes = options.maxBytes;
+    this.character = options.character;
+    this.encoding = options.encoding;
+    this.receivedBytes = options.receivedBytes;
+    this.totalBytes = options.totalBytes;
   }
 }
 
@@ -45,6 +68,9 @@ export const parseFilesystemErrorReason = (value: unknown): FilesystemErrorReaso
     case 'outside-workspace':
     case 'invalid-response':
     case 'busy':
+    case 'unencodable':
+    case 'unknown-encoding':
+    case 'encoding-changed':
       return value;
     default:
       return 'unknown';

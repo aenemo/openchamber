@@ -1,23 +1,27 @@
 import { z } from 'zod';
-import { OPENCODE_CONFIG_DIR, OPENCODE_DATA_DIR } from './opencodeConfigPaths';
+import { OPENCODE_CONFIG_DIR } from './opencodeConfigPaths';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fetchOpenCodeGoUsage, isOpenCodeGoKeyRefusal, OPENCODE_GO_KEY_EXPIRED, type OpenCodeGoApiKeyCredential, type OpenCodeGoConsoleCredential } from './opencodeGoQuota';
+import { fetchOpenCodeGoUsage, isOpenCodeGoKeyRefusal, isOpenCodeGoUnsubscribed, OPENCODE_GO_KEY_EXPIRED, type OpenCodeGoApiKeyCredential, type OpenCodeGoConsoleCredential } from './opencodeGoQuota';
 import { fetchOpenCodeZenUsage, type OpenCodeZenCredential } from '../../web/server/lib/quota/providers/opencode-zen.js';
+import { asKimiPayload, kimiUsageWindows } from '../../web/server/lib/quota/providers/kimi-windows.js';
 import { fetchMistralUsage } from '../../web/server/lib/quota/providers/mistral-billing.js';
 import { deleteLegacyOllamaCloudCredential, deleteLegacyOpenCodeGoCredential, readCredential } from './quotaCredentials';
 import { readOpenCodeCredentials } from './opencodeAuth';
 import { readConfig } from './opencodeConfig';
 import { isRecord, toProviderEntity } from './opencode-config-v2';
 import { fetchExeDevUsage } from './exeDevQuota';
-import { refreshGoogleAccessToken } from '../../web/server/lib/quota/providers/google/oauth.js';
 import { readConsoleBudgets, withConsoleBudgets, type ConsoleBudgets } from '../../web/server/lib/quota/console-budgets.js';
-import { antigravityHeaders, warnIfGeminiGroupMissing } from '../../web/server/lib/quota/providers/antigravity/client.js';
 import { miniMaxStatusError } from '../../web/server/lib/quota/providers/minimax-status.js';
+import { codexUnauthorizedMessage } from '../../web/server/lib/quota/providers/codex-unauthorized.js';
 import { readCodexCliLogin, signInEmailOf } from '../../web/server/lib/quota/providers/codex-cli.js';
+import { codexAccessToken, codexCredentialEntry } from '../../web/server/lib/quota/providers/codex-credential.js';
+import { codexStoredLabel, codexUsageWindows } from '../../web/server/lib/quota/providers/codex-usage.js';
 import { isUsageTimeout, requestCodexUsage, requestUsageWithDeadline, type UsageResponse } from './usageRequest';
-import { formatCredits } from '../../web/server/lib/quota/utils/formatters.js';
 import { fetchCursorSummaryWindow } from '../../web/server/lib/quota/providers/cursor-summary.js';
+import { readTeamQuotaAfterFailure } from '../../web/server/lib/quota/providers/zhipuai-team-quota.js';
+import { CLAUDE_ACCESS_EXPIRED_ERROR, CLAUDE_HOME_UNREADABLE_ERROR, CLAUDE_SESSION_EXPIRED_ERROR, claudeAccessState, claudeAccountSource, claudeLoginExpiry, isClaudeConnected, type ClaudeCredential } from '../../web/server/lib/quota/providers/claude/auth.js';
+import { findClaudeLogin } from './claudeLogin';
 
 type AuthEntry = Record<string, unknown> | string;
 type AuthFile = Record<string, AuthEntry>;
@@ -75,23 +79,6 @@ type OpenAiUsagePayload = {
       used_percent?: number | string;
     };
   };
-};
-
-type GoogleModelsPayload = {
-  models?: Record<string, {
-    quotaInfo?: {
-      remainingFraction?: number;
-      resetTime?: string;
-    };
-  }>;
-};
-
-type GoogleQuotaBucketsPayload = {
-  buckets?: Array<{
-    modelId?: string;
-    remainingFraction?: number;
-    resetTime?: string;
-  }>;
 };
 
 type ZaiLimit = {
@@ -263,6 +250,8 @@ type ProviderResult = {
   error?: string;
   planLabel?: string | null;
   accountLabel?: string | null;
+  accountSource?: 'codex-cli' | 'claude-code' | 'claude-env';
+  loginExpired?: 'claude-code' | 'opencode';
 };
 
 const XAI_USAGE_ENDPOINT = 'https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig';
@@ -275,80 +264,9 @@ type XaiAuthEntry = Record<string, unknown> & {
   expires?: unknown;
 };
 
-const ANTIGRAVITY_ACCOUNTS_PATHS = [
-  path.join(OPENCODE_CONFIG_DIR, 'antigravity-accounts.json'),
-  path.join(OPENCODE_DATA_DIR, 'antigravity-accounts.json'),
-];
-
-const DEFAULT_PROJECT_ID = 'rising-fact-p41fc';
-const GOOGLE_FIVE_HOUR_WINDOW_SECONDS = 5 * 60 * 60;
-const GOOGLE_DAILY_WINDOW_SECONDS = 24 * 60 * 60;
-const GOOGLE_WEEKLY_WINDOW_SECONDS = 7 * 24 * 60 * 60;
-const GOOGLE_PRIMARY_ENDPOINT = 'https://cloudcode-pa.googleapis.com';
-
-const GOOGLE_ENDPOINTS = [
-  'https://daily-cloudcode-pa.sandbox.googleapis.com',
-  'https://autopush-cloudcode-pa.sandbox.googleapis.com',
-  GOOGLE_PRIMARY_ENDPOINT,
-];
-
-const ANTIGRAVITY_ENDPOINTS = [
-  'https://daily-cloudcode-pa.googleapis.com',
-  'https://daily-cloudcode-pa.sandbox.googleapis.com',
-  GOOGLE_PRIMARY_ENDPOINT,
-];
-
-const GOOGLE_HEADERS = {
-  'User-Agent': 'antigravity/1.11.5 windows/amd64',
-  'X-Goog-Api-Client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
-  'Client-Metadata':
-    '{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}',
-};
-
-const resolveGoogleWindow = (sourceId: GoogleAuthSource['sourceId'], resetAt: number | null) => {
-  if (sourceId === 'gemini') {
-    return { label: 'daily', seconds: GOOGLE_DAILY_WINDOW_SECONDS } as const;
-  }
-
-  if (sourceId === 'antigravity') {
-    const remainingSeconds = typeof resetAt === 'number'
-      ? Math.max(0, Math.round((resetAt - Date.now()) / 1000))
-      : null;
-
-    if (remainingSeconds !== null && remainingSeconds > 36 * 60 * 60) {
-      return { label: 'weekly', seconds: GOOGLE_WEEKLY_WINDOW_SECONDS } as const;
-    }
-
-    if (remainingSeconds !== null && remainingSeconds > 10 * 60 * 60) {
-      return { label: 'daily', seconds: GOOGLE_DAILY_WINDOW_SECONDS } as const;
-    }
-
-    return { label: '5h', seconds: GOOGLE_FIVE_HOUR_WINDOW_SECONDS } as const;
-  }
-
-  return { label: 'daily', seconds: GOOGLE_DAILY_WINDOW_SECONDS } as const;
-};
-
 const ZAI_TOKEN_WINDOW_SECONDS: Record<number, number> = {
   3: 60 * 60,
   6: 7 * 24 * 60 * 60,
-};
-
-const readJsonFile = (filePath: string): Record<string, unknown> | null => {
-  if (!fs.existsSync(filePath)) {
-    return null;
-  }
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object') return null;
-    return parsed as Record<string, unknown>;
-  } catch (error) {
-    console.warn(`Failed to read JSON file: ${filePath}`, error);
-    return null;
-  }
 };
 
 const getAuthEntry = (auth: AuthFile, aliases: string[]) => {
@@ -383,20 +301,6 @@ const asNonEmptyString = (value: unknown): string | null => {
 
 const ollamaApiKeyFrom = (entry: ReturnType<typeof normalizeAuthEntry>): string | null =>
   asNonEmptyString(entry?.key) ?? asNonEmptyString(entry?.token);
-
-const parseGoogleRefreshToken = (rawRefreshToken: unknown) => {
-  const refreshToken = asNonEmptyString(rawRefreshToken);
-  if (!refreshToken) {
-    return { refreshToken: null, projectId: null, managedProjectId: null };
-  }
-
-  const [rawToken = '', rawProject = '', rawManagedProject = ''] = refreshToken.split('|');
-  return {
-    refreshToken: asNonEmptyString(rawToken),
-    projectId: asNonEmptyString(rawProject),
-    managedProjectId: asNonEmptyString(rawManagedProject),
-  };
-};
 
 const toNumber = (value: unknown): number | null => {
   if (typeof value === 'number' && Number.isFinite(value)) {
@@ -510,6 +414,7 @@ const buildResult = (data: {
   error?: string;
   planLabel?: string | null;
   accountLabel?: string | null;
+  accountSource?: ProviderResult['accountSource'];
 }): ProviderResult => {
   const result: ProviderResult = {
     providerId: data.providerId,
@@ -522,6 +427,7 @@ const buildResult = (data: {
   };
   if (data.planLabel) result.planLabel = data.planLabel;
   if (data.accountLabel) result.accountLabel = data.accountLabel;
+  if (data.accountSource) result.accountSource = data.accountSource;
   return result;
 };
 
@@ -773,22 +679,6 @@ const formatMoney = (value: number | null) => {
   return value.toFixed(2);
 };
 
-const durationToLabel = (duration?: number, unit?: string) => {
-  if (!duration || !unit) return 'limit';
-  if (unit === 'TIME_UNIT_MINUTE') return `${duration}m`;
-  if (unit === 'TIME_UNIT_HOUR') return `${duration}h`;
-  if (unit === 'TIME_UNIT_DAY') return `${duration}d`;
-  return 'limit';
-};
-
-const durationToSeconds = (duration?: number, unit?: string) => {
-  if (!duration || !unit) return null;
-  if (unit === 'TIME_UNIT_MINUTE') return duration * 60;
-  if (unit === 'TIME_UNIT_HOUR') return duration * 3600;
-  if (unit === 'TIME_UNIT_DAY') return duration * 86400;
-  return null;
-};
-
 const KIMI_AUTH_ALIASES = ['kimi-code-plan-cn', 'kimi-for-coding', 'kimi', 'kimi-code-plan-global'];
 
 const collectKimiApiKeys = (auth: AuthFile): { apiKey: string; endpoint: string }[] => {
@@ -822,22 +712,15 @@ export const listConfiguredQuotaProviders = async () => {
     configured.add('ollama-cloud');
   }
 
-  const anthropicAuth = normalizeAuthEntry(getAuthEntry(auth, ['anthropic', 'claude']));
-  if (anthropicAuth && ((anthropicAuth as Record<string, unknown>).access || (anthropicAuth as Record<string, unknown>).token)) {
+  const claudeLogin = findClaudeLogin(auth);
+  if (isClaudeConnected(auth) && (claudeLogin.context.configDir || claudeLogin.credential)) {
     configured.add('claude');
   }
 
-  const openaiAuth = normalizeAuthEntry(getAuthEntry(auth, ['openai', 'codex', 'chatgpt']));
-  if (openaiAuth && ((openaiAuth as Record<string, unknown>).access || (openaiAuth as Record<string, unknown>).token)) {
+  if (codexCredentialEntry(auth)) {
     configured.add('codex');
   }
 
-  if (resolveGeminiCliAuth(auth)) {
-    configured.add('google');
-  }
-  if (resolveAntigravityAuth()) {
-    configured.add('antigravity');
-  }
 
   const zaiAuth = normalizeAuthEntry(getAuthEntry(auth, ['zai-coding-plan', 'zai', 'z.ai']));
   if (zaiAuth && ((zaiAuth as Record<string, unknown>).key || (zaiAuth as Record<string, unknown>).token)) {
@@ -933,13 +816,14 @@ const codexErrorBodySchema = z.object({ error: z.object({ type: z.string() }) })
 // SAFETY: every field of the payload is read through toNumber/toTimestamp/asNonEmptyString, so a shape other than the one asserted yields no window rather than a wrong one.
 const codexUsagePayloadOf = (response: UsageResponse) => response.json() as Promise<OpenAiUsagePayload>;
 
-const codexUsageResult = (payload: OpenAiUsagePayload, accountLabel: string | null = null): ProviderResult => buildResult({
+const codexUsageResult = (payload: OpenAiUsagePayload, accountLabel: string | null, accountSource?: 'codex-cli'): ProviderResult => buildResult({
   providerId: 'codex',
   providerName: 'Codex',
   ok: true,
   configured: true,
-  usage: { windows: codexUsageWindowsOf(payload) },
+  usage: { windows: codexUsageWindows(payload) },
   accountLabel,
+  accountSource,
 });
 
 const codexFailure = (error: string, configured = true): ProviderResult => buildResult({
@@ -961,25 +845,27 @@ const codexUsageFromCli = async (): Promise<ProviderResult | null> => {
   const response = await requestCodexUsage(login.accessToken, login.accountId).catch(unlessTimedOut);
   if (!response?.ok) return null;
   const payload = await codexUsagePayloadOf(response);
-  return codexUsageResult(payload, asNonEmptyString(payload?.email) ?? signInEmailOf(login.accessToken));
+  return codexUsageResult(payload, asNonEmptyString(payload?.email) ?? signInEmailOf(login.accessToken), 'codex-cli');
 };
 
 const fetchCodexQuota = async (): Promise<ProviderResult> => {
   const auth = await readOpenCodeCredentials();
-  const entry = normalizeAuthEntry(getAuthEntry(auth, ['openai', 'codex', 'chatgpt'])) as Record<string, unknown> | null;
-  const accessToken = (entry?.access as string | undefined) ?? (entry?.token as string | undefined);
+  const entry = codexCredentialEntry(auth);
+  const accessToken = codexAccessToken(entry);
   const accountId = entry?.accountId as string | undefined;
 
   if (!accessToken) return codexFailure('Not configured', false);
 
   try {
     const response = await requestCodexUsage(accessToken, accountId);
-    if (response.ok) return codexUsageResult(await codexUsagePayloadOf(response));
+    if (response.ok) {
+      const payload = await codexUsagePayloadOf(response);
+      return codexUsageResult(payload, codexStoredLabel(entry, payload) ?? asNonEmptyString(payload?.email));
+    }
     if (response.status !== 401) return codexFailure(`API error: ${response.status}`);
-
     const body = codexErrorBodySchema.safeParse(await response.json().catch(unlessTimedOut));
     if (!body.success || body.data.error.type !== 'rejected_by_access_enforcement') {
-      return codexFailure('Session expired \u2014 please re-authenticate with OpenAI');
+      return codexFailure(codexUnauthorizedMessage(entry));
     }
     return await codexUsageFromCli()
       ?? codexFailure('OpenAI shows usage for Sign in with ChatGPT only at chatgpt.com/settings/usage. The legacy Codex sign-ins show it here.');
@@ -989,554 +875,10 @@ const fetchCodexQuota = async (): Promise<ProviderResult> => {
   }
 };
 
-const codexUsageWindowsOf = (payload: OpenAiUsagePayload) => {
-  const primary = payload?.rate_limit?.primary_window ?? null;
-  const secondary = payload?.rate_limit?.secondary_window ?? null;
-  const credits = payload?.credits ?? null;
-
-  const windows: Record<string, UsageWindow> = {};
-  if (primary) {
-    const windowSeconds = toNumber(primary.limit_window_seconds);
-    windows[resolveWindowLabel(windowSeconds)] = toUsageWindow({
-      usedPercent: toNumber(primary.used_percent),
-      windowSeconds,
-      resetAt: toTimestamp(primary.reset_at),
-    });
-  }
-  if (secondary) {
-    const windowSeconds = toNumber(secondary.limit_window_seconds);
-    windows[resolveWindowLabel(windowSeconds)] = toUsageWindow({
-      usedPercent: toNumber(secondary.used_percent),
-      windowSeconds,
-      resetAt: toTimestamp(secondary.reset_at),
-    });
-  }
-  if (credits) {
-    const balance = toNumber(credits.balance);
-    const unlimited = Boolean(credits.unlimited);
-    const valueLabel = unlimited
-      ? 'Unlimited'
-      : balance !== null
-        ? formatCredits(balance)
-        : null;
-    windows.credits_balance = toUsageWindow({
-      usedPercent: null,
-      windowSeconds: null,
-      resetAt: null,
-      valueLabel,
-    });
-  }
-  if (payload?.spend_control?.individual_limit) {
-    const spendLimit = payload.spend_control.individual_limit;
-    const used = toNumber(spendLimit.used);
-    const limit = toNumber(spendLimit.limit);
-    const isUsd = spendLimit.unit === 'usd';
-    const valueLabel = used !== null && limit !== null
-      ? isUsd
-        ? `$${formatMoney(used)} / $${formatMoney(limit)}`
-        : `${used.toFixed(0)} / ${limit.toFixed(0)} used`
-      : null;
-    windows[isUsd ? 'usage' : 'credits'] = toUsageWindow({
-      usedPercent: toNumber(spendLimit.used_percent),
-      windowSeconds: null,
-      resetAt: null,
-      valueLabel,
-    });
-  }
-  return windows;
-};
-
-type GoogleAuthSource = {
-  sourceId: 'gemini' | 'antigravity';
-  sourceLabel: string;
-  accessToken?: string;
-  refreshToken?: string;
-  expires?: number;
-  projectId?: string;
-  email?: string;
-};
-
-const resolveGeminiCliAuth = (auth: AuthFile): GoogleAuthSource | null => {
-  const entry = normalizeAuthEntry(getAuthEntry(auth, ['google', 'google.oauth'])) as Record<string, unknown> | null;
-  const entryObject = asObject(entry);
-  if (!entryObject) {
-    return null;
-  }
-
-  const oauthObject = asObject(entryObject.oauth) ?? entryObject;
-  const accessToken = asNonEmptyString(oauthObject.access) ?? asNonEmptyString(oauthObject.token);
-  const refreshParts = parseGoogleRefreshToken(oauthObject.refresh);
-
-  if ((oauthObject.methodID !== undefined && !['oauth', 'gemini-cli'].includes(String(oauthObject.methodID))) || (!accessToken && !refreshParts.refreshToken)) {
-    return null;
-  }
-
-  return {
-    sourceId: 'gemini',
-    sourceLabel: 'Gemini',
-    accessToken: accessToken ?? undefined,
-    refreshToken: refreshParts.refreshToken ?? undefined,
-    projectId: (refreshParts.projectId ?? refreshParts.managedProjectId) ?? undefined,
-    expires: toTimestamp(oauthObject.expires) ?? undefined,
-  };
-};
-
-const resolveAntigravityAuth = (): GoogleAuthSource | null => {
-  for (const filePath of ANTIGRAVITY_ACCOUNTS_PATHS) {
-    const data = readJsonFile(filePath);
-    const accounts = data?.accounts;
-    if (Array.isArray(accounts) && accounts.length > 0) {
-      const index = typeof (data as Record<string, unknown>)?.activeIndex === 'number'
-        ? (data as Record<string, unknown>).activeIndex as number
-        : 0;
-      const account = (accounts[index] as Record<string, unknown> | undefined) ?? (accounts[0] as Record<string, unknown> | undefined);
-      if (account?.refreshToken) {
-        const refreshParts = parseGoogleRefreshToken(account.refreshToken);
-        return {
-          sourceId: 'antigravity',
-          sourceLabel: 'Antigravity',
-          refreshToken: refreshParts.refreshToken ?? undefined,
-          projectId: asNonEmptyString(account.projectId)
-            ?? asNonEmptyString(account.managedProjectId)
-            ?? refreshParts.projectId
-            ?? refreshParts.managedProjectId
-            ?? undefined,
-          email: asNonEmptyString(account.email) ?? undefined,
-        };
-      }
-    }
-  }
-
-  return null;
-};
-
-const resolveGoogleAuthSources = (auth: AuthFile): GoogleAuthSource[] => {
-  const sources: GoogleAuthSource[] = [];
-
-  const geminiAuth = resolveGeminiCliAuth(auth);
-  if (geminiAuth) {
-    sources.push(geminiAuth);
-  }
-
-  return sources;
-};
-
-const fetchGoogleQuotaBuckets = async (accessToken: string, projectId?: string) => {
-  const body = projectId ? { project: projectId } : {};
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeout = controller ? setTimeout(() => controller.abort(), 15000) : null;
-  try {
-    const response = await fetch(`${GOOGLE_PRIMARY_ENDPOINT}/v1internal:retrieveUserQuota`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      signal: controller?.signal,
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    return await response.json() as GoogleQuotaBucketsPayload;
-  } catch {
-    return null;
-  } finally {
-    if (timeout) {
-      clearTimeout(timeout);
-    }
-  }
-};
-
-const fetchGoogleModels = async (
-  accessToken: string,
-  projectId?: string,
-  endpoints: readonly string[] = GOOGLE_ENDPOINTS,
-  clientHeaders: Record<string, string> = GOOGLE_HEADERS,
-) => {
-  const body = projectId ? { project: projectId } : {};
-
-  for (const endpoint of endpoints) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeout = controller ? setTimeout(() => controller.abort(), 15000) : null;
-    try {
-      const response = await fetch(`${endpoint}/v1internal:fetchAvailableModels`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          ...clientHeaders,
-        },
-        body: JSON.stringify(body),
-        signal: controller?.signal,
-      });
-
-      if (response.ok) {
-        return await response.json() as Record<string, unknown>;
-      }
-    } catch {
-      // fall through
-    } finally {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-    }
-  }
-
-  return null;
-};
-
-const fetchGoogleQuota = async (): Promise<ProviderResult> => {
-  const authSources = resolveGoogleAuthSources(await readOpenCodeCredentials());
-  if (!authSources.length) {
-    return buildResult({
-      providerId: 'google',
-      providerName: 'Google',
-      ok: false,
-      configured: false,
-      error: 'Not configured',
-    });
-  }
-
-  const models: Record<string, ProviderUsage> = {};
-  const sourceErrors: string[] = [];
-
-  for (const source of authSources) {
-    const now = Date.now();
-    let accessToken = source.accessToken;
-
-    if (!accessToken || (typeof source.expires === 'number' && source.expires <= now)) {
-      if (!source.refreshToken) {
-        sourceErrors.push(`${source.sourceLabel}: Missing refresh token`);
-        continue;
-      }
-      const result = await refreshGoogleAccessToken(source.refreshToken, 'gemini', { fallbackToAntigravity: true });
-      if (!result.ok) {
-        sourceErrors.push(`${source.sourceLabel}: Failed to refresh OAuth token`);
-        continue;
-      }
-      accessToken = result.accessToken;
-    }
-
-    const projectId = source.projectId ?? DEFAULT_PROJECT_ID;
-    let mergedAnyModel = false;
-
-    if (source.sourceId === 'gemini') {
-      const quotaPayload = await fetchGoogleQuotaBuckets(accessToken, projectId);
-      const buckets = Array.isArray(quotaPayload?.buckets) ? quotaPayload.buckets : [];
-
-      for (const bucket of buckets) {
-        const modelId = asNonEmptyString(bucket.modelId);
-        if (!modelId) {
-          continue;
-        }
-
-        const scopedName = modelId.startsWith(`${source.sourceId}/`)
-          ? modelId
-          : `${source.sourceId}/${modelId}`;
-
-        const remainingFraction = toNumber(bucket.remainingFraction);
-        const remainingPercent = remainingFraction !== null
-          ? Math.round(remainingFraction * 100)
-          : null;
-        const usedPercent = remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
-        const resetAt = toTimestamp(bucket.resetTime);
-        const window = resolveGoogleWindow(source.sourceId, resetAt);
-
-        models[scopedName] = {
-          windows: {
-            [window.label]: toUsageWindow({
-              usedPercent,
-              windowSeconds: window.seconds,
-              resetAt,
-            }),
-          },
-        };
-        mergedAnyModel = true;
-      }
-    }
-
-    const payload = await fetchGoogleModels(accessToken, projectId);
-    if (payload && typeof payload === 'object') {
-      const payloadModels = (payload as GoogleModelsPayload).models ?? {};
-      for (const [modelName, modelData] of Object.entries(payloadModels)) {
-        const scopedName = modelName.startsWith(`${source.sourceId}/`)
-          ? modelName
-          : `${source.sourceId}/${modelName}`;
-        const quotaInfo = modelData?.quotaInfo;
-        const remainingFraction = quotaInfo?.remainingFraction;
-        const remainingPercent = typeof remainingFraction === 'number'
-          ? Math.round(remainingFraction * 100)
-          : null;
-        const usedPercent = remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
-        const resetAt = quotaInfo?.resetTime
-          ? new Date(quotaInfo.resetTime).getTime()
-          : null;
-        const window = resolveGoogleWindow(source.sourceId, resetAt);
-        models[scopedName] = {
-          windows: {
-            [window.label]: toUsageWindow({
-              usedPercent,
-              windowSeconds: window.seconds,
-              resetAt,
-            }),
-          },
-        };
-        mergedAnyModel = true;
-      }
-    }
-
-    if (!mergedAnyModel) {
-      sourceErrors.push(`${source.sourceLabel}: Failed to fetch models`);
-    }
-  }
-
-  if (!Object.keys(models).length) {
-    return buildResult({
-      providerId: 'google',
-      providerName: 'Google',
-      ok: false,
-      configured: true,
-      error: sourceErrors[0] ?? 'Failed to fetch models',
-    });
-  }
-
-  return buildResult({
-    providerId: 'google',
-    providerName: 'Google',
-    ok: true,
-    configured: true,
-    usage: {
-      windows: {},
-      models: Object.keys(models).length ? models : undefined,
-    },
-  });
-};
-
-type QuotaSummaryBucketPayload = {
-  bucketId?: string;
-  window?: string;
-  remainingFraction?: number;
-  resetTime?: string;
-  displayName?: string;
-};
-
-type QuotaSummaryGroupPayload = {
-  displayName?: string;
-  buckets?: QuotaSummaryBucketPayload[];
-};
-
-type QuotaSummaryPayload = {
-  groups?: QuotaSummaryGroupPayload[];
-};
-
-const fetchAntigravityQuotaSummary = async (accessToken: string, projectId?: string): Promise<QuotaSummaryPayload | null> => {
-  const body = projectId ? { project: projectId } : {};
-
-  for (const endpoint of ANTIGRAVITY_ENDPOINTS) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timeout = controller ? setTimeout(() => controller.abort(), 15000) : null;
-    try {
-      const response = await fetch(`${endpoint}/v1internal:retrieveUserQuotaSummary`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          ...antigravityHeaders(),
-        },
-        body: JSON.stringify(body),
-        signal: controller?.signal,
-      });
-
-      if (response.ok) {
-        return await response.json() as QuotaSummaryPayload;
-      }
-    } catch {
-      // fall through
-    } finally {
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-    }
-  }
-
-  return null;
-};
-
-const fetchAntigravityQuota = async (): Promise<ProviderResult> => {
-  const auth = resolveAntigravityAuth();
-  if (!auth || !auth.refreshToken) {
-    return buildResult({
-      providerId: 'antigravity',
-      providerName: 'Antigravity',
-      ok: false,
-      configured: false,
-      error: 'Not configured',
-    });
-  }
-
-  const result = await refreshGoogleAccessToken(auth.refreshToken, 'antigravity');
-  const accessToken = result.ok ? result.accessToken : null;
-  if (!accessToken) {
-    return buildResult({
-      providerId: 'antigravity',
-      providerName: 'Antigravity',
-      ok: false,
-      configured: true,
-      error: 'Failed to refresh Antigravity token',
-    });
-  }
-
-  const projectId = auth.projectId ?? DEFAULT_PROJECT_ID;
-
-  const [summaryPayload, rawModelsPayload] = await Promise.all([
-    fetchAntigravityQuotaSummary(accessToken, projectId),
-    fetchGoogleModels(accessToken, projectId, ANTIGRAVITY_ENDPOINTS, antigravityHeaders()),
-  ]);
-
-  warnIfGeminiGroupMissing(summaryPayload);
-
-  const modelGroupWindows: Array<{
-    groupType: 'gemini' | '3p';
-    windows: Record<string, UsageWindow>;
-    bucket5h?: { remainingFraction: number };
-    bucketWeekly?: { remainingFraction: number };
-  }> = [];
-
-  const groups = summaryPayload?.groups ?? [];
-  for (const group of groups) {
-    const groupName = (group.displayName ?? '').toLowerCase();
-    const is3p = groupName.includes('claude') || groupName.includes('gpt') || groupName.includes('3p');
-    const groupType: 'gemini' | '3p' = is3p ? '3p' : 'gemini';
-
-    const windows: Record<string, UsageWindow> = {};
-    let bucket5h: { remainingFraction: number } | undefined;
-    let bucketWeekly: { remainingFraction: number } | undefined;
-
-    for (const b of group.buckets ?? []) {
-      const remainingFraction = toNumber(b.remainingFraction);
-      const remainingPercent = remainingFraction !== null ? Math.round(remainingFraction * 100) : null;
-      const usedPercent = remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
-      const resetAt = toTimestamp(b.resetTime);
-      const windowStr = (b.window ?? b.bucketId ?? '').toLowerCase();
-
-      let label = '5h';
-      let seconds = GOOGLE_FIVE_HOUR_WINDOW_SECONDS;
-
-      if (windowStr.includes('week') || windowStr.includes('7d')) {
-        label = 'weekly';
-        seconds = GOOGLE_WEEKLY_WINDOW_SECONDS;
-        bucketWeekly = { remainingFraction: remainingFraction ?? 1 };
-      } else if (windowStr.includes('day') || windowStr.includes('daily')) {
-        label = 'daily';
-        seconds = GOOGLE_DAILY_WINDOW_SECONDS;
-      } else {
-        label = '5h';
-        seconds = GOOGLE_FIVE_HOUR_WINDOW_SECONDS;
-        bucket5h = { remainingFraction: remainingFraction ?? 1 };
-      }
-
-      windows[label] = toUsageWindow({
-        usedPercent,
-        windowSeconds: seconds,
-        resetAt,
-      });
-    }
-
-    modelGroupWindows.push({
-      groupType,
-      windows,
-      bucket5h,
-      bucketWeekly,
-    });
-  }
-
-  const models: Record<string, ProviderUsage> = {};
-  const rawModels = (rawModelsPayload as GoogleModelsPayload)?.models ?? {};
-
-  for (const [modelName, modelData] of Object.entries(rawModels)) {
-    const name = asNonEmptyString(modelName);
-    if (!name) continue;
-
-    const lowerName = name.toLowerCase();
-    const is3p = lowerName.includes('claude') || lowerName.includes('gpt');
-    const matchedGroup = modelGroupWindows.find((g) => is3p ? g.groupType === '3p' : g.groupType === 'gemini');
-
-    if (matchedGroup && Object.keys(matchedGroup.windows).length > 0) {
-      const isWeeklyConstrained = matchedGroup.bucketWeekly
-        && (matchedGroup.bucketWeekly.remainingFraction <= 0.001
-          || (matchedGroup.bucket5h && matchedGroup.bucketWeekly.remainingFraction < matchedGroup.bucket5h.remainingFraction));
-
-      const reorderedWindows: Record<string, UsageWindow> = {};
-      if (isWeeklyConstrained && matchedGroup.windows.weekly) {
-        reorderedWindows.weekly = matchedGroup.windows.weekly;
-        if (matchedGroup.windows['5h']) {
-          reorderedWindows['5h'] = matchedGroup.windows['5h'];
-        }
-      } else {
-        if (matchedGroup.windows['5h']) {
-          reorderedWindows['5h'] = matchedGroup.windows['5h'];
-        }
-        if (matchedGroup.windows.weekly) {
-          reorderedWindows.weekly = matchedGroup.windows.weekly;
-        }
-      }
-
-      for (const [wLabel, wData] of Object.entries(matchedGroup.windows)) {
-        if (!reorderedWindows[wLabel]) {
-          reorderedWindows[wLabel] = wData;
-        }
-      }
-
-      models[name] = { windows: reorderedWindows };
-    } else {
-      const quotaInfo = modelData?.quotaInfo;
-      const remainingFraction = quotaInfo?.remainingFraction;
-      const remainingPercent = typeof remainingFraction === 'number' ? Math.round(remainingFraction * 100) : null;
-      const usedPercent = remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
-      const resetAt = quotaInfo?.resetTime ? new Date(quotaInfo.resetTime).getTime() : null;
-      const window = resolveGoogleWindow('antigravity', resetAt);
-
-      models[name] = {
-        windows: {
-          [window.label]: toUsageWindow({
-            usedPercent,
-            windowSeconds: window.seconds,
-            resetAt,
-          }),
-        },
-      };
-    }
-  }
-
-  if (!Object.keys(models).length) {
-    return buildResult({
-      providerId: 'antigravity',
-      providerName: 'Antigravity',
-      ok: false,
-      configured: true,
-      error: 'Failed to fetch Antigravity quota',
-    });
-  }
-
-  return buildResult({
-    providerId: 'antigravity',
-    providerName: 'Antigravity',
-    ok: true,
-    configured: true,
-    usage: {
-      windows: {},
-      models: Object.keys(models).length ? models : undefined,
-    },
-  });
-};
-
 const CLAUDE_DEFAULT_COOLDOWN_MS = 5 * 60 * 1000;
 const CLAUDE_MAX_COOLDOWN_MS = 60 * 60 * 1000;
 let claudeCredentialFingerprint: string | null = null;
-let claudeCachedUsage: ProviderUsage | null = null;
+let claudeCachedUsage: { usage: ProviderUsage; fetchedAt: number } | null = null;
 let claudeCooldownUntil = 0;
 
 const claudeCooldownFromResponse = (response: UsageResponse): number => {
@@ -1554,15 +896,9 @@ const claudeCooldownFromResponse = (response: UsageResponse): number => {
   return CLAUDE_DEFAULT_COOLDOWN_MS;
 };
 
-const buildClaudeRateLimitResult = (): ProviderResult => (
+const buildClaudeRateLimitResult = (accountLabel: string | null, credential: ClaudeCredential): ProviderResult => (
   claudeCachedUsage
-    ? buildResult({
-        providerId: 'claude',
-        providerName: 'Claude',
-        ok: true,
-        configured: true,
-        usage: claudeCachedUsage,
-      })
+    ? { ...buildResult({ providerId: 'claude', providerName: 'Claude', ok: true, configured: true, accountLabel, ...claudeAccountSource(credential) }), ...claudeCachedUsage }
     : buildResult({
         providerId: 'claude',
         providerName: 'Claude',
@@ -1639,12 +975,13 @@ const buildClaudeUsage = (payload: Record<string, unknown>): ProviderUsage => {
   return Object.keys(models).length ? { windows, models } : { windows };
 };
 
+const claudeFailure = (error: string): ProviderResult => buildResult({ providerId: 'claude', providerName: 'Claude', ok: false, configured: true, error });
+
 const fetchClaudeQuota = async (): Promise<ProviderResult> => {
   const auth = await readOpenCodeCredentials();
-  const entry = normalizeAuthEntry(getAuthEntry(auth, ['anthropic', 'claude'])) as Record<string, unknown> | null;
-  const accessToken = (entry?.access as string | undefined) ?? (entry?.token as string | undefined);
-
-  if (!accessToken) {
+  const { credential, context } = findClaudeLogin(auth);
+  if (!credential) {
+    if (isClaudeConnected(auth) && context.configDir) return claudeFailure(CLAUDE_HOME_UNREADABLE_ERROR);
     return buildResult({
       providerId: 'claude',
       providerName: 'Claude',
@@ -1653,25 +990,21 @@ const fetchClaudeQuota = async (): Promise<ProviderResult> => {
       error: 'Not configured',
     });
   }
+  const { accessToken } = credential;
+  const accountLabel = credential.accountLabel ?? null;
 
-  const refreshToken = typeof entry?.refresh === 'string' ? entry.refresh : '';
-  const fingerprint = `${accessToken}\0${refreshToken}`;
+  const fingerprint = `${accessToken}\0${credential.refreshToken ?? ''}`;
   if (claudeCredentialFingerprint !== fingerprint) {
     claudeCredentialFingerprint = fingerprint;
     claudeCachedUsage = null;
     claudeCooldownUntil = 0;
   }
-  const expiresAt = normalizeTimestamp(entry?.expires);
-  if (expiresAt !== null && expiresAt > 0 && expiresAt <= Date.now()) {
-    return buildResult({
-      providerId: 'claude',
-      providerName: 'Claude',
-      ok: false,
-      configured: true,
-      error: 'Claude session expired. Open Claude Code to sign in again.',
-    });
+  const access = claudeAccessState(credential);
+  if (access === 'renewable') {
+    return { ...buildResult({ providerId: 'claude', providerName: 'Claude', ok: false, configured: true, error: CLAUDE_ACCESS_EXPIRED_ERROR, accountLabel, ...claudeAccountSource(credential) }), ...claudeCachedUsage };
   }
-  if (Date.now() < claudeCooldownUntil) return buildClaudeRateLimitResult();
+  if (access === 'login-expired') return { ...claudeFailure(CLAUDE_SESSION_EXPIRED_ERROR), ...claudeLoginExpiry(credential, context) };
+  if (Date.now() < claudeCooldownUntil) return buildClaudeRateLimitResult(accountLabel, credential);
 
   try {
     const response = await requestUsageWithDeadline('https://api.anthropic.com/api/oauth/usage', {
@@ -1684,18 +1017,10 @@ const fetchClaudeQuota = async (): Promise<ProviderResult> => {
 
     if (response.status === 429) {
       claudeCooldownUntil = Date.now() + claudeCooldownFromResponse(response);
-      return buildClaudeRateLimitResult();
+      return buildClaudeRateLimitResult(accountLabel, credential);
     }
 
-    if (response.status === 401) {
-      return buildResult({
-        providerId: 'claude',
-        providerName: 'Claude',
-        ok: false,
-        configured: true,
-        error: 'Claude session expired. Open Claude Code to sign in again.',
-      });
-    }
+    if (response.status === 401) return { ...claudeFailure(CLAUDE_SESSION_EXPIRED_ERROR), ...claudeLoginExpiry(credential, context) };
 
     if (response.status === 403) {
       return buildResult({
@@ -1719,14 +1044,9 @@ const fetchClaudeQuota = async (): Promise<ProviderResult> => {
 
     const payload = await response.json() as Record<string, unknown>;
     const usage = buildClaudeUsage(payload);
-    claudeCachedUsage = usage;
-    return buildResult({
-      providerId: 'claude',
-      providerName: 'Claude',
-      ok: true,
-      configured: true,
-      usage,
-    });
+    const result = buildResult({ providerId: 'claude', providerName: 'Claude', ok: true, configured: true, usage, accountLabel, ...claudeAccountSource(credential) });
+    claudeCachedUsage = { usage, fetchedAt: result.fetchedAt };
+    return result;
   } catch (error) {
     const timedOut = isUsageTimeout(error);
     return buildResult({
@@ -1981,81 +1301,6 @@ const fetchCopilotAddonQuota = async (): Promise<ProviderResult> => {
   }
 };
 
-const computeKimiUsedPercent = (
-  total: number | null,
-  used: number | null,
-  remaining: number | null,
-): number | null => {
-  if (!total) return null;
-  if (used !== null) {
-    return Math.max(0, Math.min(100, (used / total) * 100));
-  }
-  if (remaining !== null) {
-    return Math.max(0, Math.min(100, 100 - (remaining / total) * 100));
-  }
-  return null;
-};
-
-type KimiRatioWindow = { key: string; label: string; windowSeconds: number | null };
-
-const KIMI_RATIO_WINDOWS: KimiRatioWindow[] = [
-  { key: 'limit_5h', label: '5h', windowSeconds: 5 * 60 * 60 },
-  { key: 'limit_7d', label: 'weekly', windowSeconds: 7 * 24 * 60 * 60 },
-  { key: 'limit_month_total', label: 'monthly', windowSeconds: null },
-];
-
-const toKimiRatioPercent = (entry: Record<string, unknown> | null): number | null => {
-  const ratio = toNumber(entry?.used_ratio);
-  return ratio === null ? null : Math.max(0, Math.min(100, ratio * 100));
-};
-
-const kimiRatioWindows = (usages: Record<string, unknown>) => {
-  const windows: Record<string, UsageWindow> = {};
-  for (const { key, label, windowSeconds } of KIMI_RATIO_WINDOWS) {
-    const entry = asObject(usages[key]);
-    if (!entry) continue;
-    const usedPercent = toKimiRatioPercent(entry);
-    if (usedPercent === null) continue;
-    windows[label] = toUsageWindow({
-      usedPercent,
-      windowSeconds,
-      resetAt: toTimestamp(entry.reset_time),
-    });
-  }
-  return windows;
-};
-
-const kimiLegacyWindows = (payload: Record<string, unknown> | null) => {
-  const windows: Record<string, UsageWindow> = {};
-  const usage = asObject(payload?.usage);
-  if (usage) {
-    windows.weekly = toUsageWindow({
-      usedPercent: computeKimiUsedPercent(toNumber(usage.limit), toNumber(usage.used), toNumber(usage.remaining)),
-      windowSeconds: null,
-      resetAt: toTimestamp(usage.resetTime),
-    });
-  }
-
-  const rawLimits = payload?.limits;
-  const limits = Array.isArray(rawLimits) ? rawLimits : [];
-  for (const raw of limits) {
-    const limit = asObject(raw);
-    const window = asObject(limit?.window);
-    const detail = asObject(limit?.detail);
-    const duration = toNumber(window?.duration) ?? undefined;
-    const timeUnit = asNonEmptyString(window?.timeUnit) ?? undefined;
-    const rawLabel = durationToLabel(duration, timeUnit);
-    const windowSeconds = durationToSeconds(duration, timeUnit);
-    const label = windowSeconds === 5 * 60 * 60 ? `Rate Limit (${rawLabel})` : rawLabel;
-    windows[label] = toUsageWindow({
-      usedPercent: computeKimiUsedPercent(toNumber(detail?.limit), toNumber(detail?.used), toNumber(detail?.remaining)),
-      windowSeconds,
-      resetAt: toTimestamp(detail?.resetTime),
-    });
-  }
-  return windows;
-};
-
 type KimiQuotaDependencies = {
   readAuth?: () => AuthFile | Promise<AuthFile>;
   fetchImpl?: (url: string, options: RequestInit) => Promise<Response>;
@@ -2137,9 +1382,7 @@ export const fetchKimiQuota = async ({ readAuth = readOpenCodeCredentials, fetch
       });
 
       if (response.ok) {
-        const payload = asObject(await response.json());
-        const usages = asObject(payload?.usages);
-        const windows = usages ? kimiRatioWindows(usages) : kimiLegacyWindows(payload);
+        const windows = kimiUsageWindows(asKimiPayload(await response.json()));
 
         return buildResult({
           providerId: 'kimi-for-coding',
@@ -3000,9 +2243,8 @@ const fetchZhipuaiCodingPlanQuota = async (): Promise<ProviderResult> => {
       return buildResult({
         providerId: 'zhipuai-coding-plan',
         providerName: 'Zhipu AI Coding Plan',
-        ok: false,
         configured: true,
-        error: failure,
+        ...await readTeamQuotaAfterFailure(apiKey, payload, failure),
       });
     }
 
@@ -3599,11 +2841,12 @@ const fetchDeepinfraQuota = async ({ readAuth = readOpenCodeCredentials }: Deepi
     // SAFETY: every DeepinfraPayload field is optional and the balance is parsed
     // below, so an unexpected body ends as "No quota data in response".
     const payload = await response.json() as DeepinfraPayload;
-    // external: https://docs.deepinfra.com/api-reference/account/me stripe_balance is negative for spendable funds and positive for money owed.
+    // external: https://docs.deepinfra.com/api-reference/account/me stripe_balance is negative for spendable funds and positive for money owed; recent is the usage since the most recent invoice, not yet taken off it.
     const rawBalance = payload?.checklist?.stripe_balance;
     const stripeBalance = String(rawBalance ?? '').trim() === '' ? null : toNumber(rawBalance);
+    const recent = String(payload?.checklist?.recent ?? '').trim() === '' ? 0 : toNumber(payload?.checklist?.recent);
 
-    if (stripeBalance === null) {
+    if (stripeBalance === null || recent === null) {
       return buildResult({
         providerId: 'deepinfra',
         providerName: 'DeepInfra',
@@ -3613,14 +2856,13 @@ const fetchDeepinfraQuota = async ({ readAuth = readOpenCodeCredentials }: Deepi
       });
     }
 
-    const availableCredits = -stripeBalance;
-    const symbol = availableCredits < 0 ? '-$' : '$';
+    const availableCredits = Math.round(-(stripeBalance + recent) * 100) / 100;
     const windows = {
       credits_balance: toUsageWindow({
         usedPercent: null,
         windowSeconds: null,
         resetAt: null,
-        valueLabel: `${symbol}${formatMoney(Math.abs(availableCredits))}`,
+        valueLabel: `${availableCredits < 0 ? '-$' : '$'}${formatMoney(Math.abs(availableCredits))}`,
       }),
     };
 
@@ -4150,7 +3392,7 @@ const fetchOpenCodeGoQuota = async (): Promise<ProviderResult> => {
         return buildResult({ providerId, providerName: 'OpenCode Go', ok: true, configured: true, usage: { windows: await fetchOpenCodeGoUsage(consoleCredential) }, accountLabel: consoleCredential.label });
       } catch (consoleError) {
         const consoleKey = 'apiKey' in consoleCredential;
-        if (!apiKey || (consoleKey && !isOpenCodeGoKeyRefusal(consoleError))) throw consoleError;
+        if (apiKey ? consoleKey && !isOpenCodeGoKeyRefusal(consoleError) : !isOpenCodeGoUnsubscribed(consoleError)) throw consoleError;
         if (!consoleKey) consoleFailure = consoleError instanceof Error ? consoleError : new Error('Request failed');
       }
     }
@@ -4247,10 +3489,6 @@ const fetchQuotaForProviderUncoalesced = async (providerId: string): Promise<Pro
       return fetchCopilotQuota();
     case 'github-copilot-addon':
       return fetchCopilotAddonQuota();
-    case 'google':
-      return fetchGoogleQuota();
-    case 'antigravity':
-      return fetchAntigravityQuota();
     case 'kimi-for-coding':
       return fetchKimiQuota();
     case 'nano-gpt':

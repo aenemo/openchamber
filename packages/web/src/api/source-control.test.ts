@@ -1008,6 +1008,27 @@ describe('createWebSourceControlAPI', () => {
     });
   });
 
+  it("carries the context's reviews only when the host sends them, dropping a malformed list", async () => {
+    const context = { ...identity, directory: '/workspace', repositoryId: 'repo_one', accountId: 'github.com#7', bindingRevision: 4, primaryRemote: 'upstream' };
+    const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
+    const payload = (reviews?: unknown[]) => {
+      const body = { identity: githubIdentity, project: null, changeRequest: null, issueComments: [], reviewComments: [], files: [] };
+      return reviews === undefined ? body : { ...body, reviews };
+    };
+    const review = { id: 'PRR_one', state: 'approved', author: { login: 'hubot' }, submittedAt: null };
+
+    runtimeFetchMock.mockResolvedValueOnce(Response.json(payload([review])));
+    await expect(api.changeRequestContext(context, 4)).resolves.toMatchObject({ reviews: [review] });
+
+    runtimeFetchMock.mockResolvedValueOnce(Response.json(payload()));
+    const absent = await api.changeRequestContext(context, 4);
+    expect('reviews' in absent).toBe(false);
+
+    runtimeFetchMock.mockResolvedValueOnce(Response.json(payload([{ ...review, state: 'approved-ish' }])));
+    const malformed = await api.changeRequestContext(context, 4);
+    expect('reviews' in malformed).toBe(false);
+  });
+
   it('parses per-person reviewer state, skips an entry it cannot read, and leaves it out when the host did not say', async () => {
     const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
     const ctx = { ...identity, directory: '/workspace', repositoryId: 'repo_one', accountId: 'github.com#7', bindingRevision: 4, primaryRemote: 'origin' };
@@ -1093,6 +1114,65 @@ describe('createWebSourceControlAPI', () => {
       4,
       { includeCIDetails: true },
     )).rejects.toThrow('invalid CI runs');
+  });
+
+  describe('writes to a paired machine', () => {
+    const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
+    const directory = `/nodes/0123456789ab${readContext.directory}`;
+    const context = { ...mutationContext, directory };
+    const comment = { ...context, body: 'Thanks' };
+    const edit = { ...comment, commentId: '1' };
+    const byId = { ...context, commentId: '1' };
+    const labels = { ...context, labels: ['bug'], add: ['bug'], remove: [] };
+
+    it.each(Object.entries({
+      'pr/create': () => api.changeRequestCreate({ ...createMutationContext, directory, title: 'Create' }),
+      'pr/update': () => api.changeRequestUpdate({ ...context, title: 'Update' }),
+      'pr/merge': () => api.changeRequestMerge({ ...context, method: 'squash' }),
+      'pr/ready': () => api.changeRequestReady(context),
+      'pr/draft': () => api.changeRequestDraft(context),
+      'pr/base': () => api.changeRequestSetBase({ ...context, base: 'next' }),
+      'pr/update-branch': () => api.changeRequestUpdateBranch({ ...context, expectedHeadSha: 'abc123' }),
+      'pr/rebase': () => api.changeRequestRebase({ ...context, expectedHeadSha: 'abc123' }),
+      'pr/comment': () => api.changeRequestComment(comment),
+      'pr/comment/update': () => api.changeRequestCommentUpdate(edit),
+      'pr/comment/delete': () => api.changeRequestCommentDelete(byId),
+      'pr/thread/start': () => api.changeRequestStartThread(comment),
+      'pr/thread/reply': () => api.changeRequestReplyToThread({ ...comment, threadId: '1' }),
+      'pr/thread/resolve': () => api.changeRequestResolveThread({ ...context, threadId: '1', resolved: true }),
+      'pr/state': () => api.changeRequestSetState({ ...context, state: 'closed' }),
+      'pr/labels': () => api.changeRequestSetLabels(labels),
+      'pr/reviewers': () => api.changeRequestSetReviewers({ ...context, reviewers: ['alex'] }),
+      'pr/review': () => api.changeRequestReview({ ...context, verdict: 'approve' }),
+      'pr/review/dismiss': () => api.changeRequestDismissReview(context),
+      'pr/review/comment': () => api.changeRequestReviewComment({ ...comment, path: 'app.ts' }),
+      'pr/review/comment/update': () => api.changeRequestReviewCommentUpdate(edit),
+      'pr/review/comment/delete': () => api.changeRequestReviewCommentDelete(byId),
+      'pr/review/discard': () => api.changeRequestReviewDiscard(context),
+      'issues/comment': () => api.issueComment(comment),
+      'issues/comment/update': () => api.issueCommentUpdate(edit),
+      'issues/comment/delete': () => api.issueCommentDelete(byId),
+      'issues/update': () => api.issueUpdate({ ...context, title: 'Update' }),
+      'issues/state': () => api.issueSetState({ ...context, state: 'closed' }),
+      'issues/assignees': () => api.issueSetAssignees({ ...context, assignees: ['alex'] }),
+      'issues/labels': () => api.issueSetLabels(labels),
+      'discussions/comment': () => api.discussionComment(comment),
+      'discussions/comment/update': () => api.discussionCommentUpdate(edit),
+      'discussions/comment/delete': () => api.discussionCommentDelete(byId),
+      'discussions/update': () => api.discussionUpdate({ ...context, title: 'Update' }),
+      'discussions/state': () => api.discussionSetState({ ...context, state: 'open' }),
+      'discussions/answer': () => api.discussionSetAnswer({ ...byId, answer: true }),
+      'discussions/labels': () => api.discussionSetLabels(labels),
+    }))('routes %s by the full key and sends the machine path in the body', async (route, send) => {
+      runtimeFetchMock.mockResolvedValueOnce(Response.json({ error: 'Machine offline' }, { status: 502 }));
+      await expect(send()).rejects.toThrow('Machine offline');
+      expect(runtimeFetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = runtimeFetchMock.mock.calls[0];
+      expect(url).toBe(`/api/source-control/github/${route}`);
+      expect(init?.method).toBe('POST');
+      expect(String(init?.query)).toBe(new URLSearchParams({ instance: 'github.com', directory }).toString());
+      expect(init?.body).toContain(`"directory":"${readContext.directory}"`);
+    });
   });
 
   it('serializes mutation authority and parses compact receipts for every operation', async () => {
@@ -1204,6 +1284,24 @@ describe('createWebSourceControlAPI', () => {
     expect(runtimeFetchMock).toHaveBeenNthCalledWith(6, '/api/source-control/github/pr/state', expect.anything());
   });
 
+  it('dismisses a review with a reason, and withdraws the viewer\'s own approval without one', async () => {
+    const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
+    runtimeFetchMock
+      .mockResolvedValueOnce(Response.json(mutationReceipt()))
+      .mockResolvedValueOnce(Response.json(mutationReceipt()));
+
+    await expect(api.changeRequestDismissReview({ ...mutationContext, reviewId: 'PRR_one', message: 'Superseded by the rewrite' }))
+      .resolves.toMatchObject({ result: {} });
+    await expect(api.changeRequestDismissReview({ ...mutationContext })).resolves.toMatchObject({ result: {} });
+
+    expect(runtimeFetchMock).toHaveBeenNthCalledWith(1, '/api/source-control/github/pr/review/dismiss', expect.objectContaining({
+      body: expect.stringContaining('"reviewId":"PRR_one","message":"Superseded by the rewrite"'),
+    }));
+    expect(runtimeFetchMock).toHaveBeenNthCalledWith(2, '/api/source-control/github/pr/review/dismiss', expect.objectContaining({
+      body: expect.not.stringContaining('"reviewId"'),
+    }));
+  });
+
   it('posts thread replies, resolutions and new threads to their routes', async () => {
     const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
     runtimeFetchMock
@@ -1236,15 +1334,15 @@ describe('createWebSourceControlAPI', () => {
       .mockResolvedValueOnce(Response.json({ connected: true, items: [{ id: 'octo', login: 'octo', avatarUrl: 'javascript:alert(1)' }] }));
     const project = { owner: 'openchamber', repo: 'openchamber' };
 
-    await api.changeRequestSetLabels({ ...mutationContext, labels: ['bug'] });
-    await api.issueSetLabels({ ...mutationContext, labels: [] });
+    await api.changeRequestSetLabels({ ...mutationContext, labels: ['bug'], add: ['bug'], remove: [] });
+    await api.issueSetLabels({ ...mutationContext, labels: [], add: [], remove: ['bug'] });
     await api.changeRequestSetReviewers({ ...mutationContext, reviewers: ['octo'] });
     await expect(api.referenceLabels(readContext, project)).resolves.toEqual([{ name: 'bug', color: 'd73a4a' }, { name: 'docs' }]);
     await expect(api.referenceReviewers(readContext, project)).resolves.toEqual([{ id: 'octo', login: 'octo', avatarUrl: 'https://avatars/octo' }]);
     await expect(api.referenceLabels(readContext, project)).rejects.toThrow('not connected');
     await expect(api.referenceReviewers(readContext, project)).rejects.toThrow('invalid user');
 
-    expect(runtimeFetchMock).toHaveBeenNthCalledWith(1, '/api/source-control/github/pr/labels', expect.objectContaining({ body: expect.stringContaining('"labels":["bug"]') }));
+    expect(runtimeFetchMock).toHaveBeenNthCalledWith(1, '/api/source-control/github/pr/labels', expect.objectContaining({ body: expect.stringContaining('"labels":["bug"],"add":["bug"],"remove":[]') }));
     expect(runtimeFetchMock).toHaveBeenNthCalledWith(2, '/api/source-control/github/issues/labels', expect.anything());
     expect(runtimeFetchMock).toHaveBeenNthCalledWith(3, '/api/source-control/github/pr/reviewers', expect.objectContaining({ body: expect.stringContaining('"reviewers":["octo"]') }));
     expect(runtimeFetchMock).toHaveBeenNthCalledWith(4, '/api/source-control/github/references/labels', expect.objectContaining({
@@ -1415,6 +1513,37 @@ describe('createWebSourceControlAPI', () => {
     await expect(createWebSourceControlAPI({ fetch: runtimeFetchMock }).changeRequestCreate({
       ...createMutationContext, title: 'Create',
     })).rejects.toMatchObject({ code: 'SOURCE_CONTROL_MUTATION_OUTCOME_UNKNOWN' });
+  });
+
+  it('asks for capabilities without a device grant when the caller says so', async () => {
+    const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
+    runtimeFetchMock.mockResolvedValueOnce(Response.json({ identity: { provider: 'gitlab', instance: 'https://gitlab.com' } }));
+    await api.capabilities({ provider: 'gitlab', instance: 'https://gitlab.com' }, undefined, { noDeviceGrant: true });
+    expect(runtimeFetchMock.mock.calls.map(([path, init]) => [path, init?.query])).toEqual([
+      ['/api/source-control/gitlab/capabilities', new URLSearchParams({ instance: 'https://gitlab.com', noDeviceGrant: '1' })],
+    ]);
+  });
+
+  it('keeps a confirmed plain-HTTP instance confirmed on capabilities, auth status and token save', async () => {
+    const api = createWebSourceControlAPI({ fetch: runtimeFetchMock });
+    const confirmed = { provider: 'gitlab', instance: 'http://192.168.1.20:8080/', insecureHttpConfirmed: true };
+    const confirmedQuery = new URLSearchParams({ instance: 'http://192.168.1.20:8080', allowInsecureHttp: '1' });
+    const status = { connected: false, accounts: [], cli: { available: false, disabled: true, active: false } };
+    runtimeFetchMock.mockResolvedValueOnce(Response.json({ identity: { provider: 'gitlab', instance: 'http://192.168.1.20:8080' } }));
+    runtimeFetchMock.mockResolvedValueOnce(Response.json(status));
+    runtimeFetchMock.mockResolvedValueOnce(Response.json({ connected: true }));
+    runtimeFetchMock.mockResolvedValueOnce(Response.json(status));
+
+    await api.capabilities(confirmed);
+    await expect(api.authStatus(confirmed)).resolves.toMatchObject({ instance: 'http://192.168.1.20:8080' });
+    await api.authSetToken(confirmed, 'secret-token');
+
+    expect(runtimeFetchMock.mock.calls.map(([path, init]) => [path, init?.query])).toEqual([
+      ['/api/source-control/gitlab/capabilities', confirmedQuery],
+      ['/api/source-control/gitlab/auth/status', confirmedQuery],
+      ['/api/source-control/gitlab/auth/token', confirmedQuery],
+      ['/api/source-control/gitlab/auth/status', confirmedQuery],
+    ]);
   });
 
   it('normalizes GitLab identities and uses GitLab auth routes', async () => {

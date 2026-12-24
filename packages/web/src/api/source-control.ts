@@ -37,6 +37,7 @@ import type {
   ReviewCommentDeleteInput,
   ReviewCommentInput,
   ReviewCommentUpdateInput,
+  ReviewDismissInput,
   ReviewDiscardInput,
   SetDiscussionAnswerInput,
   SetDiscussionStateInput,
@@ -53,7 +54,6 @@ import type {
   SourceControlDeviceFlowComplete,
   SourceControlDeviceFlowStart,
   SourceControlIdentity,
-  SourceControlEmptyMutationResult,
   SourceControlCreateMutationTarget,
   SourceControlExistingMutationTarget,
   SourceControlExpectedMutationTarget,
@@ -81,25 +81,24 @@ import type {
   RepositorySelector,
 } from '@openchamber/ui/lib/api/types';
 import { SourceControlInstanceAliasError, SourceControlInstanceOtherProviderError } from '@openchamber/ui/lib/api/types';
-import { runtimeFetch } from '@openchamber/ui/lib/runtime-fetch';
-import { createItemWrites, writeFlags } from './source-control-item-writes';
-import type { RuntimeFetchOptions } from '@openchamber/ui/lib/runtime-fetch';
+import { machinePathOf } from '@openchamber/ui/lib/locations/location';
+import { runtimeFetch, type RuntimeFetchOptions } from '@openchamber/ui/lib/runtime-fetch';
+import { boundReadQuery, capabilitiesQuery, machineScopeQuery } from './source-control-queries';
+import { branchWriteFlags, createItemWrites, writeFlags } from './source-control-item-writes';
 import { parseBindingResponse, resolveBindingReadiness } from '../../server/lib/source-control/binding-contract.js';
+import { normalizeOriginIdentity } from './source-control-origin';
 import { isExtensionProviderId, isProviderUserId } from '../../server/lib/source-control/provider-id.js';
 import type { SourceControlProviderDescriptor } from '@openchamber/ui/lib/source-control/providers/descriptor';
-import { fetchChangeRequestListStatuses, fetchChangeRequestReviewState, fetchRepositoryReferenceDetail, fetchRepositoryReferences, fetchRepositoryReferencesAcross } from './repository-references';
+import { fetchChangeRequestListStatuses, fetchChangeRequestReviewState, fetchRepositoryReferenceDetail, fetchRepositoryReferences, fetchRepositoryReferencesAcross, parseReviewSummaries } from './repository-references';
+import { hasExactKeys, parseEmptyMutationResult } from './source-control-mutation-result';
 import { isHttpUrl, parseSourceReferenceLinks } from './source-reference-link';
 import { parseRepositoryRemote } from './repository-remote';
 import { BUILT_IN_SOURCE_CONTROL_PROVIDERS, fetchSourceControlProviders, providerPath } from './source-control-providers';
+import { createBranchWrites } from './source-control-branch-writes';
 import { parseReviewerStates } from './review-state';
 import { isBooleanValue, isNonEmptyString, isNumberValue, isPositiveSafeInteger, isStringValue, type BoundaryScalar } from './boundary-guards';
 
-interface ErrorResponse {
-  error?: string;
-  code?: string;
-
-  provider?: string;
-}
+interface ErrorResponse { error?: string; code?: string; provider?: string; }
 
 class SourceControlRequestError extends Error {
   constructor(message: string, readonly code?: string) {
@@ -194,7 +193,7 @@ export interface MutationReceiptDTO extends ErrorResponse {
   result: MutationResultDTO;
 }
 
-interface MutationResultDTO {
+export interface MutationResultDTO {
   merged?: boolean;
   message?: string;
   outcome?: string;
@@ -225,7 +224,7 @@ type PostBody =
   | (MutationBody<SourceControlExistingMutationTarget> & { threadId: string; body: string })
   | (MutationBody<SourceControlExistingMutationTarget> & { threadId: string; resolved: boolean })
   | (MutationBody<SourceControlExistingMutationTarget> & { state: SetStateInput['state']; reason?: IssueCloseReason })
-  | (MutationBody<SourceControlExistingMutationTarget> & { labels: string[] })
+  | (MutationBody<SourceControlExistingMutationTarget> & { labels: string[]; add: string[]; remove: string[] })
   | (MutationBody<SourceControlExistingMutationTarget> & { assignees: string[] })
   | (MutationBody<SourceControlExistingMutationTarget> & { reviewers: string[] })
   | (MutationBody<SourceControlExistingMutationTarget> & { body: string; replyTo?: string })
@@ -233,6 +232,7 @@ type PostBody =
   | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string; answer: boolean })
   | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string; body: string })
   | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string })
+  | (MutationBody<SourceControlExistingMutationTarget> & { reviewId?: string; message?: string; dismissed?: boolean })
   | ReviewBody
   | MutationBody;
 
@@ -261,22 +261,6 @@ rememberProviderInstances(BUILT_IN_SOURCE_CONTROL_PROVIDERS);
 
 const providerLabel = (identity: SourceControlIdentity): string => providerInstances.get(identity.provider)?.label ?? identity.provider;
 
-const normalizeOriginInstance = (identity: SourceControlIdentity): SourceControlIdentity => {
-  const raw = identity.instance.trim();
-  let url: URL;
-  try {
-    url = new URL(raw.includes('://') ? raw : `https://${raw}`);
-  } catch {
-    throw new Error(`Invalid source control instance: ${identity.instance}`);
-  }
-  const loopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname.toLowerCase());
-  if (url.username || url.password || url.search || url.hash || (url.pathname && url.pathname !== '/')
-    || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
-    throw new Error(`Invalid ${providerLabel(identity)} instance: ${identity.instance}`);
-  }
-  return { provider: identity.provider, instance: url.origin };
-};
-
 const normalizeHostInstance = (identity: SourceControlIdentity): SourceControlIdentity => {
   const value = identity.instance.trim().toLowerCase().replace(/\.$/, '');
   let host = value;
@@ -298,7 +282,7 @@ const normalizeHostInstance = (identity: SourceControlIdentity): SourceControlId
 export const normalizeIdentity = (identity: SourceControlIdentity): SourceControlIdentity => {
   const normalized = (providerInstances.get(identity.provider)?.format ?? 'origin') === 'host'
     ? normalizeHostInstance(identity)
-    : normalizeOriginInstance(identity);
+    : normalizeOriginIdentity(identity, providerLabel(identity));
   const result: SourceControlIdentity = identity.instanceSshUrl?.trim()
     ? { ...normalized, instanceSshUrl: identity.instanceSshUrl.trim() }
     : normalized;
@@ -398,6 +382,7 @@ const request = async <TResult extends ErrorResponse | null>(
     ...init,
     query: new URLSearchParams([
       ['instance', normalized.instance],
+      ...(identity.insecureHttpConfirmed ? [['allowInsecureHttp', '1']] : []),
       ...(query ? Array.from(query.entries()) : []),
     ]),
     headers: { Accept: 'application/json', ...init.headers },
@@ -411,18 +396,6 @@ const request = async <TResult extends ErrorResponse | null>(
     throw new SourceControlRequestError(message, payload?.code);
   }
   return payload;
-};
-
-const boundReadQuery = (context: SourceControlReadContext): URLSearchParams => {
-  const query = new URLSearchParams({
-    directory: context.directory,
-    repositoryId: context.repositoryId,
-    accountId: context.accountId,
-    bindingRevision: String(context.bindingRevision),
-    primaryRemote: context.primaryRemote,
-  });
-  if (context.linked) query.set('linked', '1');
-  return query;
 };
 
 
@@ -439,21 +412,14 @@ export const post = <TResult extends ErrorResponse>(
   identity: SourceControlIdentity,
   path: string,
   body: PostBody,
-): Promise<TResult> => request<TResult>(fetch, identity, path, {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify(body),
-});
-
-type ExactKeyValue = MutationReceiptDTO
-  | MutationReceiptDTO['actor']
-  | MutationReceiptDTO['target']
-  | MutationReceiptDTO['target']['project']
-  | MutationResultDTO;
-
-const hasExactKeys = (value: ExactKeyValue, keys: readonly string[]): boolean => {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && actual.every((key) => keys.includes(key));
+  query?: URLSearchParams,
+): Promise<TResult> => {
+  const directory = 'directory' in body ? body.directory : undefined;
+  return request<TResult>(fetch, identity, path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(directory ? { ...body, directory: machinePathOf(directory) } : body),
+  }, query ?? machineScopeQuery(directory));
 };
 
 export function mutationBody(
@@ -579,11 +545,6 @@ export const parseMutationReceipt = <TResult>(
     replayed: payload.replayed,
     result: parseResult(payload.result),
   };
-};
-
-export const parseEmptyMutationResult = (result: MutationResultDTO): SourceControlEmptyMutationResult => {
-  if (!hasExactKeys(result, [])) throw new Error('Source control response contained an invalid mutation result');
-  return {};
 };
 
 const MERGE_OUTCOMES = ['queued', 'merging', 'auto-merge', 'cancelled'] as const;
@@ -1033,12 +994,12 @@ const parseSourceComment = (comment: IssueComment, identity: SourceControlIdenti
   if (thread !== undefined && (!thread || !isValidId(thread.id) || !isBooleanValue(thread.resolved)
     || !isBooleanValue(thread.resolvable) || !isBooleanValue(thread.first)
     || (thread.canResolve !== undefined && !isBooleanValue(thread.canResolve))
-    || (thread.canReply !== undefined && !isBooleanValue(thread.canReply)))) {
+    || (thread.canReply !== undefined && !isBooleanValue(thread.canReply)) || (thread.outdated !== undefined && !isBooleanValue(thread.outdated)))) {
     throw new Error('Source control response contained an invalid comment thread');
   }
   const result: IssueComment = { ...identity, id: String(comment.id), url: comment.url, body: comment.body };
   if (thread) {
-    result.thread = { id: String(thread.id), resolved: thread.resolved, resolvable: thread.resolvable, first: thread.first };
+    result.thread = { id: String(thread.id), resolved: thread.resolved, resolvable: thread.resolvable, first: thread.first }; if (thread.outdated === true) result.thread.outdated = true;
     if (thread.canResolve !== undefined) result.thread.canResolve = thread.canResolve;
     if (thread.canReply !== undefined) result.thread.canReply = thread.canReply;
   }
@@ -1198,6 +1159,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
   const fetch = options.fetch ?? runtimeFetch;
 
   return {
+    ...createBranchWrites(fetch),
     repositoryContext: async (directory) => parseRepositoryContext(await repositoryRequest<RepositoryContextDTO>(
       fetch, '/api/source-control/repository-context', directory,
     )),
@@ -1239,8 +1201,8 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       if (!response.ok) throw new Error(payload.error || response.statusText || 'Failed to list source control instances');
       return payload.instances.map(normalizeIdentity);
     },
-    capabilities: async (identity): Promise<SourceControlCapabilities> => {
-      const payload = await request<SourceControlCapabilities & ErrorResponse>(fetch, identity, '/capabilities');
+    capabilities: async (identity, directory, options): Promise<SourceControlCapabilities> => {
+      const payload = await request<SourceControlCapabilities & ErrorResponse>(fetch, identity, '/capabilities', {}, capabilitiesQuery(directory, options));
       return {
         identity: normalizeIdentity(payload.identity),
         authentication: payload.authentication,
@@ -1256,9 +1218,9 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
         ci: payload.ci,
       };
     },
-    authStatus: async (identity) => {
+    authStatus: async (identity, directory) => {
       const normalized = normalizeIdentity(identity);
-      return parseProviderAuthStatus(await request<ProviderAuthStatusDTO & ErrorResponse>(fetch, normalized, '/auth/status'), normalized);
+      return parseProviderAuthStatus(await request<ProviderAuthStatusDTO & ErrorResponse>(fetch, identity, '/auth/status', {}, machineScopeQuery(directory)), normalized);
     },
     authStart: async (identity): Promise<SourceControlDeviceFlowStart> => {
       const payload = await request<DeviceFlowStartDTO & ErrorResponse>(fetch, identity, '/auth/start', {
@@ -1305,12 +1267,11 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     },
     authSetToken: async (identity, token, tokenOptions) => {
       const normalized = normalizeIdentity(identity);
-      await post<ErrorResponse>(fetch, normalized, '/auth/token', tokenOptions?.username ? { token, username: tokenOptions.username } : { token });
-      return parseProviderAuthStatus(await request<ProviderAuthStatusDTO & ErrorResponse>(fetch, normalized, '/auth/status'), normalized);
+      await post<ErrorResponse>(fetch, identity, '/auth/token', tokenOptions?.username ? { token, username: tokenOptions.username } : { token });
+      return parseProviderAuthStatus(await request<ProviderAuthStatusDTO & ErrorResponse>(fetch, identity, '/auth/status'), normalized);
     },
     authSetSshUrl: async (identity, sshUrl) => {
-      const normalized = normalizeIdentity(identity);
-      const payload = await post<{ sshUrl?: string | null; error?: string }>(fetch, normalized, '/auth/ssh-url', { sshUrl });
+      const payload = await post<{ sshUrl?: string | null; error?: string }>(fetch, identity, '/auth/ssh-url', { sshUrl });
       if (payload.sshUrl !== null && !isNonEmptyString(payload.sshUrl)) {
         throw new Error('Source control response contained an invalid SSH URL');
       }
@@ -1347,9 +1308,9 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       }
       return { removed: payload.removed };
     },
-    authActivate: async (identity, accountId) => {
+    authActivate: async (identity, accountId, directory) => {
       const normalized = normalizeIdentity(identity);
-      return parseProviderAuthStatus(await post<ProviderAuthStatusDTO & ErrorResponse>(fetch, normalized, '/auth/activate', { accountId }), normalized);
+      return parseProviderAuthStatus(await post<ProviderAuthStatusDTO & ErrorResponse>(fetch, normalized, '/auth/activate', { accountId }, machineScopeQuery(directory)), normalized);
     },
     authSetCliDisabled: async (identity, disabled) => {
       const normalized = normalizeIdentity(identity);
@@ -1367,11 +1328,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     },
     changeRequestCreate: async (payload: CreateChangeRequestInput) => {
       const identity = normalizeIdentity(payload);
-      const context = mutationBody(payload, identity, 'create');
-      const body: CreateBody = {
-        ...context,
-        title: payload.title,
-      };
+      const body: CreateBody = { ...mutationBody(payload, identity, 'create'), title: payload.title };
       if (payload.body !== undefined) body.body = payload.body;
       if (payload.draft !== undefined) body.draft = payload.draft;
       if (payload.remote) body.remote = payload.remote;
@@ -1530,6 +1487,11 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/review/discard', mutationBody(payload, identity, 'existing'));
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
+    changeRequestDismissReview: async (payload: ReviewDismissInput) => {
+      const identity = normalizeIdentity(payload);
+      const body = { ...mutationBody(payload, identity, 'existing'), reviewId: payload.reviewId, message: payload.message, dismissed: payload.dismissed };
+      return parseMutationReceipt(await post<MutationReceiptDTO>(fetch, identity, '/pr/review/dismiss', body), payload, identity, parseEmptyMutationResult);
+    },
     changeRequestSetState: async (payload: SetStateInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/state', {
@@ -1541,14 +1503,14 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     changeRequestSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
     issueSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
@@ -1610,7 +1572,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     discussionSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
@@ -1679,6 +1641,10 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
         if (!Array.isArray(payload.revisions)) throw new Error('Source control response contained invalid revisions');
         result.revisions = payload.revisions.map((revision) => parseSourceRevision(revision, normalized));
       }
+      Object.assign(result, branchWriteFlags(payload));
+      const reviews = parseReviewSummaries(payload.reviews);
+      if (reviews) result.reviews = reviews;
+      if (payload.canDismissReviews === true || payload.canDismissReviews === false) result.canDismissReviews = payload.canDismissReviews;
       return result;
     },
 

@@ -1,4 +1,5 @@
 import type { NotificationPayload, NotificationsAPI } from '@openchamber/ui/lib/api/types';
+import { isGuestExtensionId } from '@openchamber/ui/lib/guests/extension-id';
 import { navigateFromNotification } from '@openchamber/ui/lib/router/notificationNavigation';
 
 const SW_READY_TIMEOUT_MS = 1500;
@@ -12,22 +13,48 @@ const isClientFocused = (): boolean => {
   return document.visibilityState === 'visible' && document.hasFocus();
 };
 
-const buildSessionTargetUrl = (sessionId?: string): string | null => {
+const buildSessionTargetUrl = (sessionId?: string, messageId?: string): string | null => {
   if (typeof sessionId !== 'string') return null;
   const trimmed = sessionId.trim();
   if (!trimmed) return null;
-  return `/?session=${encodeURIComponent(trimmed)}`;
+  const session = `/?session=${encodeURIComponent(trimmed)}`;
+  return messageId ? `${session}&message=${encodeURIComponent(messageId)}` : session;
+};
+
+const buildTrackerItemTargetUrl = (itemUrl?: string, directory?: string): string | null => {
+  const url = itemUrl?.trim() ?? '';
+  if (!url) return null;
+  const params = new URLSearchParams({ item: url });
+  const folder = directory?.trim() ?? '';
+  if (folder) params.set('itemDir', folder);
+  return `/?${params.toString()}`;
+};
+
+const buildExtensionTargetUrl = (guestId?: string): string | null => {
+  const id = guestId?.trim() ?? '';
+  return isGuestExtensionId(id) ? `/?${new URLSearchParams({ extension: id }).toString()}` : null;
+};
+
+const buildWorkflowRunTargetUrl = (runId?: string, directory?: string): string | null => {
+  const run = runId?.trim() ?? '';
+  const folder = directory?.trim() ?? '';
+  return run && folder ? `/?${new URLSearchParams({ workflowRun: run, workflowDir: folder }).toString()}` : null;
 };
 
 type NotificationTarget = {
   url: string;
-  sessionId: string;
+  sessionId?: string;
 };
 
 const getNotificationTarget = (payload?: NotificationPayload): NotificationTarget | undefined => {
   const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId.trim() : '';
-  if (!sessionId) return undefined;
-  const url = buildSessionTargetUrl(sessionId);
+  if (!sessionId) {
+    const url = buildWorkflowRunTargetUrl(payload?.workflowRunId, payload?.directory)
+      ?? buildExtensionTargetUrl(payload?.guestId)
+      ?? buildTrackerItemTargetUrl(payload?.itemUrl, payload?.directory);
+    return url ? { url } : undefined;
+  }
+  const url = buildSessionTargetUrl(sessionId, payload?.messageId);
   if (!url) return undefined;
   return { url, sessionId };
 };
@@ -263,7 +290,11 @@ const notifyWithDesktop = async (payload?: NotificationPayload): Promise<boolean
         tag: payload?.tag,
         kind: payload?.kind,
         sessionId: payload?.sessionId,
+        messageId: payload?.messageId,
         directory: payload?.directory,
+        itemUrl: payload?.itemUrl,
+        workflowRunId: payload?.workflowRunId,
+        guestId: payload?.guestId,
         runtimeKey: payload?.runtimeKey,
         requireHidden: payload?.requireHidden,
         showWhenFocused: payload?.showWhenFocused,

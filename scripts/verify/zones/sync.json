@@ -187,6 +187,7 @@
             {"do": "see", "on": "dialog", "text": "Archive session?"},
             {"do": "click", "on": "dialog.button", "text": "Archive", "exact": true},
             {"do": "gone", "on": "sidebar.row", "session": "a"},
+            {"do": "gone", "on": "sidebar.listBusy"},
             {"do": "reload"},
             {"do": "see", "on": "sidebar.row", "session": "b"},
             {"do": "see", "on": "sidebar.row", "session": "a", "count": 0, "timeout": 1}
@@ -205,6 +206,7 @@
             {"do": "screenshot", "name": "confirm"},
             {"do": "click", "on": "dialog.button", "text": "Delete"},
             {"do": "gone", "on": "sidebar.row", "session": "a"},
+            {"do": "gone", "on": "sidebar.listBusy"},
             {"do": "reload"},
             {"do": "see", "on": "sidebar.row", "session": "b"},
             {"do": "see", "on": "sidebar.row", "session": "a", "count": 0, "timeout": 1}
@@ -497,9 +499,9 @@
       "id": "row-actions",
       "name": "A row's hover buttons",
       "sources": ["packages/ui/src/components/session/sidebar/sessions/SessionRowActions.tsx", "packages/ui/src/components/session/sidebar/sessions/QuickSessionAction.tsx", "packages/ui/src/components/session/sidebar/sessions/sessionRowLayout.ts", "packages/ui/src/components/session/sidebar/sessions/useSessionRowWork.ts", "packages/ui/src/components/session/sidebar/sessions/sessionWorkToggle.ts", "packages/ui/src/components/session/sidebar/shell/ConfirmDialogs.tsx", "packages/ui/src/components/session/sidebar/pages/SidebarPageRow.tsx", "packages/ui/src/components/views/ArchiveView.tsx"],
-      "what": "Pointing at a row shows its buttons: Track as in work for a session that is not in work, and Archive, which turns into Delete while Shift is held and then deletes without asking.",
+      "what": "Pointing at a row shows its buttons: Track as in work for a session that is not in work, and Archive, which turns into Delete while Shift is held and then deletes without asking, after a 5-second Undo.",
       "reach": "Point at a session row in the sidebar.",
-      "proof": "Track puts the session under In work; with Shift held the button reads Delete, and its click removes the session with no dialog, for good.",
+      "proof": "Track puts the session under In work; with Shift held the button reads Delete, and its click removes the session with no dialog, for good once the Undo toast is gone; Undo on that toast brings the session back and keeps it.",
       "scenarios": [
         {
           "id": "track",
@@ -518,7 +520,7 @@
         {
           "id": "shift-delete",
           "kind": "path",
-          "title": "With Shift held Archive becomes Delete and deletes at once, not to the Archive",
+          "title": "With Shift held Archive becomes Delete and deletes without a dialog, not to the Archive",
           "steps": [
             {"do": "session.create", "as": "a", "title": "Actions delete me"},
             {"do": "session.create", "as": "c", "title": "Actions archive me"},
@@ -535,12 +537,33 @@
             {"do": "click", "on": "sidebar.rowDelete", "session": "a", "mods": ["shift"]},
             {"do": "gone", "on": "sidebar.row", "session": "a"},
             {"do": "see", "on": "dialog", "count": 0, "timeout": 1},
+            {"do": "gone", "on": "sidebar.listBusy"},
             {"do": "reload"},
             {"do": "see", "on": "sidebar.row", "session": "b"},
             {"do": "see", "on": "sidebar.row", "session": "a", "count": 0, "timeout": 1},
             {"do": "click", "on": "sidebar.page", "text": "Archive", "exact": true},
             {"do": "see", "on": "archive.page", "text": "Actions archive me"},
             {"do": "see", "on": "archive.page", "text": "Actions delete me", "count": 0, "timeout": 1}
+          ]
+        },
+        {
+          "id": "shift-delete-undo",
+          "kind": "path",
+          "title": "Undo on the delete toast brings the session back, and it is never deleted",
+          "steps": [
+            {"do": "session.create", "as": "a", "title": "Actions undo me"},
+            {"do": "session.create", "as": "b", "title": "Actions survivor"},
+            {"do": "open", "session": "b"},
+            {"do": "hover", "on": "sidebar.row", "session": "a"},
+            {"do": "hover", "on": "sidebar.row", "session": "a", "mods": ["shift"]},
+            {"do": "click", "on": "sidebar.rowDelete", "session": "a", "mods": ["shift"]},
+            {"do": "gone", "on": "sidebar.row", "session": "a"},
+            {"do": "click", "on": "toast.action", "text": "Undo"},
+            {"do": "see", "on": "sidebar.row", "session": "a"},
+            {"do": "steady", "on": "sidebar.row", "session": "a", "count": 1, "ms": 6000},
+            {"do": "gone", "on": "sidebar.listBusy"},
+            {"do": "reload"},
+            {"do": "see", "on": "sidebar.row", "session": "a"}
           ]
         }
       ]
@@ -622,6 +645,39 @@
             {"do": "see", "on": "sidebar.rowQuestion", "session": "b", "timeout": 40},
             {"do": "see", "on": "sidebar.rowRunning", "session": "b", "count": 0, "timeout": 1},
             {"do": "see", "on": "sidebar.rowBold", "session": "b"}
+          ]
+        },
+        {
+          "id": "hidden-child-permission",
+          "kind": "path",
+          "title": "The parent row's shield opens the folded subagent that waits for the permission",
+          "steps": [
+            {"do": "file.write", "path": "notes.secret", "content": "rotate the staging key on Friday\n"},
+            {"do": "session.create", "as": "a", "title": "State hidden child open"},
+            {"do": "session.create", "as": "p", "title": "State hidden child asks"},
+            {"do": "open", "session": "a"},
+            {"do": "session.send", "session": "p", "prompt": "Hand the secret notes to a subagent.", "wait": false},
+            {"do": "see", "on": "sidebar.rowPermission", "session": "p", "timeout": 40},
+            {"do": "click", "on": "sidebar.rowPermission", "session": "p"},
+            {"do": "see", "on": "chat.readOnlyBanner", "text": "Subagent sessions cannot be prompted."},
+            {"do": "see", "on": "chat.permissionButton", "text": "Allow once"}
+          ]
+        },
+        {
+          "id": "hidden-worker-elsewhere-permission",
+          "kind": "path",
+          "title": "The parent row's shield opens a folded worker in another worktree, in that worktree",
+          "steps": [
+            {"do": "session.create", "as": "a", "title": "State worker elsewhere open"},
+            {"do": "session.create", "as": "p", "title": "State worker elsewhere asks"},
+            {"do": "open", "session": "a"},
+            {"do": "session.send", "session": "p", "prompt": "Start a worker of your own in a new worktree for the secret notes.", "timeout": 120},
+            {"do": "see", "on": "sidebar.anyRow", "text": "Notes worker", "count": 0},
+            {"do": "see", "on": "sidebar.rowPermission", "session": "p", "timeout": 40},
+            {"do": "click", "on": "sidebar.rowPermission", "session": "p"},
+            {"do": "see", "on": "chat.message", "text": "Read the secret notes."},
+            {"do": "see", "on": "workStatus", "text": "notes-check"},
+            {"do": "see", "on": "chat.permissionButton", "text": "Allow once"}
           ]
         },
         {
@@ -893,6 +949,57 @@
           ]
         },
         {
+          "id": "pinned-chat",
+          "kind": "path",
+          "title": "A Chat shows in its chosen pin list, stays in Chats beside Pinned and leaves Chats for a claiming list",
+          "steps": [
+            {"do": "settings", "values": {
+              "sidebarShowChatsSection": true, "sidebarShowPinnedSection": true, "sidebarKeepPinnedInPlace": true,
+              "sidebarPinLists": [{"id": "reference", "name": "Reference pins"}],
+              "sidebarSections": [
+                {"kind": "custom", "id": "reference-section", "name": "Reference pins", "grouping": "time", "claims": true, "filter": {"pins": ["reference"]}},
+                {"kind": "custom", "id": "project-sessions", "name": "Project sessions", "grouping": "time", "filter": {"kinds": ["session"]}}
+              ]
+            }},
+            {"do": "session.create", "as": "projectSession", "title": "Project session"},
+            {"do": "open", "session": "projectSession"},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "projectSession", "scope": "activity:section:project-sessions"},
+            {"do": "hover", "on": "sidebar.section", "text": "Chats", "exact": true},
+            {"do": "click", "on": "sidebar.newChat"},
+            {"do": "click", "on": "composer.editor"},
+            {"do": "type", "text": "The sidebar jumps to the top whenever I collapse a project and open it again after a reload. Where is the scroll position lost?"},
+            {"do": "press", "key": "Enter"},
+            {"do": "see", "on": "chat.answer", "text": "The list remounts"},
+            {"do": "remember", "on": "sidebar.anyActiveRow", "attr": "data-session-row", "as": "chat"},
+            {"do": "remember", "on": "sidebar.row", "session": "chat", "attr": "data-session-scope", "as": "chatScope"},
+            {"do": "click", "on": "sidebar.rowMainInScope", "session": "chat", "scope": "chatScope", "button": "right"},
+            {"do": "hover", "on": "menu.item", "text": "Pin to", "exact": true},
+            {"do": "click", "on": "menu.item", "text": "Pinned", "exact": true},
+            {"do": "see", "on": "sidebar.rowPinned", "session": "chat"},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:pinned"},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "chat", "scope": "chatScope"},
+            {"do": "click", "on": "sidebar.rowMainInScope", "session": "chat", "scope": "chatScope", "button": "right"},
+            {"do": "hover", "on": "menu.item", "text": "Pin to", "exact": true},
+            {"do": "click", "on": "menu.item", "text": "Reference pins", "exact": true},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:section:reference-section"},
+            {"do": "gone", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:pinned"},
+            {"do": "gone", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:section:project-sessions"},
+            {"do": "gone", "on": "sidebar.rowInScope", "session": "chat", "scope": "chatScope"},
+            {"do": "reload"},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:section:reference-section"},
+            {"do": "gone", "on": "sidebar.rowInScope", "session": "chat", "scope": "chatScope"},
+            {"do": "click", "on": "sidebar.rowMainInScope", "session": "chat", "scope": "activity:section:reference-section", "button": "right"},
+            {"do": "click", "on": "menu.item", "text": "Archive"},
+            {"do": "see", "on": "dialog", "text": "Archive session?", "count": 1},
+            {"do": "click", "on": "dialog.button", "text": "Cancel", "exact": true},
+            {"do": "click", "on": "sidebar.rowMainInScope", "session": "chat", "scope": "activity:section:reference-section", "button": "right"},
+            {"do": "hover", "on": "menu.item", "text": "Pin to", "exact": true},
+            {"do": "click", "on": "menu.item", "text": "Unpin session", "exact": true},
+            {"do": "gone", "on": "sidebar.rowInScope", "session": "chat", "scope": "activity:section:reference-section"},
+            {"do": "see", "on": "sidebar.rowInScope", "session": "chat", "scope": "chatScope"}
+          ]
+        },
+        {
           "id": "unpin",
           "kind": "path",
           "title": "Unpin takes a session out of Pinned and leaves its project row",
@@ -957,7 +1064,7 @@
     {
       "id": "search",
       "name": "Searching sessions from the sidebar",
-      "sources": ["packages/ui/src/components/session/sidebar/shell/SidebarHeader.tsx", "packages/ui/src/components/session/sidebar/sidebarConversationSearch.ts", "packages/ui/src/components/session/sidebar/useSidebarConversationSearch.ts", "packages/ui/src/components/session/sidebar/SidebarConversationRow.tsx", "packages/ui/src/components/session/sidebar/list/SessionProjectCollection.tsx", "packages/ui/src/components/session/sidebar/list/sessionCollection.ts", "packages/ui/src/components/session/sidebar/sessionSidebarRowModel.ts"],
+      "sources": ["packages/ui/src/components/session/sidebar/shell/SidebarHeader.tsx", "packages/ui/src/components/session/sidebar/shell/useSidebarSearchState.ts", "packages/ui/src/components/session/sidebar/sidebarConversationSearch.ts", "packages/ui/src/components/session/sidebar/useSidebarConversationSearch.ts", "packages/ui/src/components/session/sidebar/SidebarConversationRow.tsx", "packages/ui/src/components/session/sidebar/list/SessionProjectCollection.tsx", "packages/ui/src/components/session/sidebar/list/sessionCollection.ts", "packages/ui/src/components/session/sidebar/sessionSidebarRowModel.ts"],
       "what": "Typing in the sidebar's search field lists the sessions whose title matches, in place of the tree; Escape brings the tree back.",
       "reach": "The Search field at the top of the left sidebar.",
       "proof": "Only the matching session is listed while the query stands, and every row is back after Escape.",

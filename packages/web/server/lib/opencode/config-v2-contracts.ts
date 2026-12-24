@@ -63,6 +63,7 @@ export interface McpEntity {
   oauth?: McpOAuth | false;
   disabled?: boolean;
   codemode?: boolean;
+  pool?: boolean;
   timeout?: McpTimeout;
   protocol?: McpProtocol;
 }
@@ -96,10 +97,12 @@ export interface ProviderModelEntity {
   disabled?: boolean;
 }
 export interface ProviderEntity {
+  discovery?: { format: 'openai' | 'openrouter' | 'litellm'; path?: string | undefined };
   canonical?: string;
   name?: string;
   package?: string;
   env?: string[];
+  compatibility?: Record<string, ConfigField>;
   settings?: Record<string, ConfigField>;
   headers?: Record<string, string>;
   body?: Record<string, ConfigField>;

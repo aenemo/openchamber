@@ -16,10 +16,12 @@ export const useAssistantForkActions = ({
     messageId,
     effectiveDirectory,
     assistantPlanText,
+    onSaved,
 }: {
     sessionId: string | undefined;
     messageId: string;
     effectiveDirectory: string | null | undefined;
+    onSaved?: () => void;
     assistantPlanText: string;
 }) => {
     const { t } = useI18n();
@@ -56,7 +58,8 @@ export const useAssistantForkActions = ({
                     directory: sourceDirectory,
                     text: assistantPlanText,
                 }, execution);
-                setIsForkDialogOpen(false);
+                if (onSaved) onSaved();
+                else setIsForkDialogOpen(false);
             } catch (error) {
                 console.error('Failed to start a session from an assistant message:', error);
                 if (error instanceof WorktreeRequiresGitRepositoryError) {
@@ -73,7 +76,7 @@ export const useAssistantForkActions = ({
                 setIsForkSubmitting(false);
             }
         },
-        [assistantPlanText, createSessionFromAssistantMessage, effectiveDirectory, getDirectoryForSession, sessionId, t]
+        [assistantPlanText, createSessionFromAssistantMessage, effectiveDirectory, getDirectoryForSession, sessionId, t, onSaved]
     );
 
     const handleForkFromHere = React.useCallback(() => {
@@ -96,7 +99,9 @@ export const useAssistantForkActions = ({
     const [askOtherModelsSession, setAskOtherModelsSession] = React.useState<Session | null>(null);
     const handleAskOtherModels = React.useCallback(() => {
         if (!sessionId) return;
-        const session = useGlobalSessionsStore.getState().activeSessions.find((entry) => entry.id === sessionId);
+        const store = useGlobalSessionsStore.getState();
+        const session = store.activeSessions.find((entry) => entry.id === sessionId)
+            ?? store.entityById.get(sessionId);
         if (!session) return;
         const identity = getMultiRunIdentity(session);
         if (identity) {

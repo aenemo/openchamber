@@ -221,7 +221,7 @@ test('right-clicking the section-wrapped projects caption opens the menu and sho
     <ThemeSystemProvider>
       <I18nProvider>
         <DndContext>
-          <SortableSidebarSection sectionId="projects" rowKey="caption:projects" disabled>
+          <SortableSidebarSection sectionId="projects" rowKey="caption:projects" disabled label="Projects">
             <ProjectCaptionSortMenu caption="projects" mobileVariant={false}>
               <SessionSidebarCaption label="Projects" collapsed={false} alwaysShowActions={false} addsProjects onToggle={() => undefined} />
             </ProjectCaptionSortMenu>

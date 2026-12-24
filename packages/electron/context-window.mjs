@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { normalizeHostUrl } from './desktop-hosts-storage.mjs';
+import { resolveHostEntryForRuntimeKey } from './notification-host-routing.mjs';
 
 const CONTEXT_WINDOW_PARAM = 'contextWindow';
 
@@ -10,6 +12,8 @@ const boundsSchema = z.object({
   width: z.number().finite().positive(),
   height: z.number().finite().positive(),
   maximized: z.boolean().catch(false),
+  fullscreen: z.boolean().optional().catch(undefined),
+  boundsSource: z.string().optional(),
 });
 
 const stateSchema = z.object({
@@ -28,3 +32,16 @@ export const buildContextWindowUrl = (pageUrl, ownerId) => {
 };
 
 export const readContextWindowState = (value) => stateSchema.parse(value ?? {});
+
+export const inheritContextWindowRuntime = (panelRuntime, { ownerRuntime, reportedRuntimeKey, readHosts }) => {
+  if (panelRuntime.relayHostId || panelRuntime.runtimeKey) return panelRuntime;
+  const apiBaseUrl = normalizeHostUrl(panelRuntime.apiBaseUrl);
+  const runtimeKey = reportedRuntimeKey || ownerRuntime?.runtimeKey;
+  if (!apiBaseUrl || !runtimeKey) return panelRuntime;
+  if (!runtimeKey.startsWith('host:') && !runtimeKey.startsWith('url:')) return panelRuntime;
+  if (!reportedRuntimeKey && normalizeHostUrl(ownerRuntime?.apiBaseUrl) !== apiBaseUrl) return panelRuntime;
+
+  const host = resolveHostEntryForRuntimeKey(runtimeKey, { hosts: readHosts() });
+  const matchesHost = normalizeHostUrl(host?.apiUrl) === apiBaseUrl || normalizeHostUrl(host?.url) === apiBaseUrl;
+  return matchesHost ? { ...panelRuntime, runtimeKey } : panelRuntime;
+};

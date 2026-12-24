@@ -12,6 +12,7 @@ export type MatchLocator = { readonly key: string; readonly part: string | null;
 export type MatchPlace =
     | { readonly kind: 'last'; readonly index: number }
     | { readonly kind: 'index'; readonly index: number }
+    | { readonly kind: 'shown'; readonly index: number; readonly locator: MatchLocator }
     | { readonly kind: 'next' | 'previous'; readonly index: number; readonly from: MatchLocator };
 
 type Match = { readonly range: Range; readonly locator: MatchLocator };
@@ -45,7 +46,7 @@ const sameMatch = (left: MatchLocator, right: MatchLocator): boolean => (
 );
 
 const mountedRows = (scrollNode: HTMLElement, target: SearchTarget): MessageRow[] => (
-    [...scrollNode.querySelectorAll<HTMLElement>(`[data-message-id="${CSS.escape(target.messageId)}"]:not([data-message-hoisted])`)]
+    [...scrollNode.querySelectorAll<HTMLElement>(`[data-message-id="${CSS.escape(target.messageId)}"]`)]
         .map((element) => {
             const [index, count] = (element.getAttribute('data-message-row') ?? '0/1').split('/').map(Number);
             return { element, index, count, rect: element.getBoundingClientRect() };
@@ -69,18 +70,31 @@ const listMatches = (rows: readonly MessageRow[], target: SearchTarget, terms: r
     }));
 };
 
-const isScrollBox = (element: HTMLElement): boolean => (
-    element.scrollHeight > element.clientHeight && /(auto|scroll)/.test(getComputedStyle(element).overflowY)
+const SCROLLABLE_OVERFLOW = /(auto|scroll)/;
+
+const canScrollY = (element: HTMLElement): boolean => (
+    element.scrollHeight > element.clientHeight && SCROLLABLE_OVERFLOW.test(getComputedStyle(element).overflowY)
 );
 
-const scrollTo = (box: HTMLElement, distance: number): boolean => {
+const canScrollX = (element: HTMLElement): boolean => (
+    element.scrollWidth > element.clientWidth && SCROLLABLE_OVERFLOW.test(getComputedStyle(element).overflowX)
+);
+
+const scrollAxis = (box: HTMLElement, axis: 'scrollTop' | 'scrollLeft', distance: number): boolean => {
     if (Math.abs(distance) <= 1) return false;
-    const before = box.scrollTop;
-    box.scrollTop += distance;
-    return Math.abs(box.scrollTop - before) > 0.5;
+    const before = box[axis];
+    box[axis] += distance;
+    return Math.abs(box[axis] - before) > 0.5;
 };
 
 const middleOf = (rect: DOMRect): number => rect.top + rect.height / 2;
+
+const centerXOf = (rect: DOMRect): number => rect.left + rect.width / 2;
+
+const isCutOffSideways = (box: HTMLElement, rect: DOMRect): boolean => {
+    const left = box.getBoundingClientRect().left + box.clientLeft;
+    return rect.left < left - 1 || rect.right > left + box.clientWidth + 1;
+};
 
 const visibleMiddle = (scrollNode: HTMLElement): number => {
     const bounds = scrollNode.getBoundingClientRect();
@@ -105,9 +119,15 @@ const shownRect = (scrollNode: HTMLElement, range: Range): DOMRect => {
 const centerRange = (scrollNode: HTMLElement, range: Range): boolean => {
     let moved = false;
     for (let box = range.startContainer.parentElement; box && box !== scrollNode && scrollNode.contains(box); box = box.parentElement) {
-        if (isScrollBox(box)) moved = scrollTo(box, middleOf(range.getBoundingClientRect()) - middleOf(box.getBoundingClientRect())) || moved;
+        if (canScrollY(box)) {
+            moved = scrollAxis(box, 'scrollTop', middleOf(range.getBoundingClientRect()) - middleOf(box.getBoundingClientRect())) || moved;
+        }
+        const rect = range.getBoundingClientRect();
+        if (canScrollX(box) && isCutOffSideways(box, rect)) {
+            moved = scrollAxis(box, 'scrollLeft', centerXOf(rect) - centerXOf(box.getBoundingClientRect())) || moved;
+        }
     }
-    return scrollTo(scrollNode, middleOf(shownRect(scrollNode, range)) - visibleMiddle(scrollNode)) || moved;
+    return scrollAxis(scrollNode, 'scrollTop', middleOf(shownRect(scrollNode, range)) - visibleMiddle(scrollNode)) || moved;
 };
 
 const walkPast = (scrollNode: HTMLElement, from: MessageRow, toward: 'below' | 'above'): void => {
@@ -118,6 +138,7 @@ const walkPast = (scrollNode: HTMLElement, from: MessageRow, toward: 'below' | '
 const startScan = (place: MatchPlace): Scan => {
     switch (place.kind) {
         case 'index': return { row: 0, step: 1, skip: place.index, anchor: null, seen: null };
+        case 'shown': return { row: place.locator.row, step: 1, skip: 0, anchor: { locator: place.locator, past: 0 }, seen: null };
         case 'last': return { row: null, step: -1, skip: 0, anchor: null, seen: null };
         case 'next':
         case 'previous':
@@ -138,6 +159,12 @@ const createMatchScan = (place: MatchPlace, target: SearchTarget, terms: readonl
 
     const advance = (rows: readonly MessageRow[]): NextMove => {
         const count = Math.max(...rows.map((row) => row.count));
+        if (scan.anchor && (scan.row === null || scan.row < 0 || scan.row >= count)) {
+            if (recounted) return { kind: 'none' };
+            recounted = true;
+            scan = startScan({ kind: 'index', index: place.index });
+            return advance(rows);
+        }
         for (let wanted = scan.row ?? count - 1; wanted >= 0 && wanted < count; wanted += scan.step) {
             scan.row = wanted;
             const here = rows.filter((row) => row.index === wanted);

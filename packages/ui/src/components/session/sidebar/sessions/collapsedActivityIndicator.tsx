@@ -3,7 +3,7 @@ import { SessionActivityIndicator } from '@/components/session/SessionActivityIn
 import { cn } from '@/lib/utils';
 import type { SessionNode } from '../types';
 import { useI18n } from '@/lib/i18n';
-import { Icon } from '@/components/icon/Icon';
+import { PendingRequestIcon } from '@/components/session/PendingRequestIcon';
 import { useCollapsedSessionActivityState, type CollapsedActivityState } from './collapsedActivityState';
 import { RowMarkTooltip } from './RowMarkTooltip';
 
@@ -25,16 +25,22 @@ export function CollapsedActivityIndicator({
           className={cn('inline-flex shrink-0 items-center text-status-warning', className)}
           aria-label={label}
         >
-          <Icon name={state === 'permission' ? 'shield' : 'question'} className="h-3 w-3" />
+          <PendingRequestIcon kind={state} />
         </span>
       </RowMarkTooltip>
     );
   }
-  return <SessionActivityIndicator state={state === 'active' ? 'running' : 'unread'} className={className} tooltip />;
+  return (
+    <SessionActivityIndicator
+      state={state === 'active' ? 'running' : state === 'failed' ? 'failed' : 'unread'}
+      className={className}
+      tooltip
+    />
+  );
 }
 
 export const CollapsedSessionActivityIndicator: React.FC<{
-  nodes: SessionNode[];
+  nodes: readonly SessionNode[];
   blockingSessionIds?: readonly string[];
 }> = ({ nodes, blockingSessionIds }) => {
   const resolved = useCollapsedSessionActivityState({ nodes, blockingSessionIds });

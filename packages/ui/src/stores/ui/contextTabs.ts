@@ -1,5 +1,5 @@
 import { isVSCodeRuntime } from '@/lib/desktop';
-import { isContextPanelMode } from '@/lib/surfaces/modes';
+import { isContextPanelMode, isPluginContextPanelMode } from '@/lib/surfaces/modes';
 import type { ContextPanelMode } from '@/lib/surfaces/modes';
 import { CONTEXT_ZONE_DEFAULT_WIDTH } from '@/lib/workspace/zones';
 import type { ContextZone } from '@/lib/workspace/zones';
@@ -81,9 +81,15 @@ export const normalizeContextTargetDirectory = (value: string | null | undefined
   return normalizeContextPanelDirectoryKey(normalizedPath) || null;
 };
 
+const normalizeContextTargetSessionId = (value: string | null | undefined): string | null => (
+  normalizeContextTabLabel(value)
+);
+
 export const contextPanelModeKeepsTargetDirectory = (mode: ContextPanelMode): boolean => {
-  return mode === 'terminal' || mode === 'chat' || mode === 'pr' || mode === 'diff' || mode === 'walkthrough';
+  return mode === 'terminal' || mode === 'chat' || mode === 'pr' || mode === 'diff' || mode === 'walkthrough' || isPluginContextPanelMode(mode);
 };
+
+const contextPanelModeKeepsTargetSession = (mode: ContextPanelMode): boolean => isPluginContextPanelMode(mode);
 
 export const isTrackerBranchTab = (tab: { mode: ContextPanelMode; targetPath: string | null }): boolean => (
   tab.mode === 'pr' && !tab.targetPath
@@ -154,6 +160,9 @@ export const createContextPanelTab = (descriptor: ContextPanelTabDescriptor): Co
   const normalizedTargetDirectory = contextPanelModeKeepsTargetDirectory(descriptor.mode)
     ? normalizeContextTargetDirectory(descriptor.targetDirectory)
     : null;
+  const normalizedTargetSessionId = contextPanelModeKeepsTargetSession(descriptor.mode)
+    ? normalizeContextTargetSessionId(descriptor.targetSessionId)
+    : null;
   const dedupeKey = normalizeContextPanelTabDedupeKey(
     descriptor.mode,
     normalizedTargetPath,
@@ -164,6 +173,7 @@ export const createContextPanelTab = (descriptor: ContextPanelTabDescriptor): Co
     mode: descriptor.mode,
     targetPath: normalizedTargetPath,
     targetDirectory: normalizedTargetDirectory,
+    targetSessionId: normalizedTargetSessionId,
     dedupeKey,
     label: normalizeContextTabLabel(descriptor.label),
     sessionTitleFallback: normalizeContextTabLabel(descriptor.sessionTitleFallback),
@@ -172,6 +182,7 @@ export const createContextPanelTab = (descriptor: ContextPanelTabDescriptor): Co
     diffScope: normalizePendingDiffScope(descriptor.diffScope) ?? (descriptor.stagedDiff === true ? 'staged' : null),
     preview: descriptor.mode === 'file' && descriptor.preview === true,
     ownerSessionId: normalizeBrowserTabOwner(descriptor.mode, descriptor.ownerSessionId),
+    usesUserLogins: descriptor.mode === 'browser' && descriptor.usesUserLogins === true,
     touchedAt: Date.now(),
   };
 };
@@ -216,6 +227,7 @@ export const sanitizeContextPanelTabs = (tabs: unknown): ContextPanelTab[] => {
       mode?: unknown;
       targetPath?: unknown;
       targetDirectory?: string | null;
+      targetSessionId?: string | null;
       dedupeKey?: unknown;
       label?: unknown;
       sessionTitleFallback?: unknown;
@@ -224,6 +236,7 @@ export const sanitizeContextPanelTabs = (tabs: unknown): ContextPanelTab[] => {
       diffScope?: unknown;
       preview?: unknown;
       ownerSessionId?: unknown;
+      usesUserLogins?: unknown;
       touchedAt?: unknown;
     };
 
@@ -238,6 +251,9 @@ export const sanitizeContextPanelTabs = (tabs: unknown): ContextPanelTab[] => {
     const targetPath = normalizeContextTargetPath(typeof candidate.targetPath === 'string' ? candidate.targetPath : null);
     const targetDirectory = contextPanelModeKeepsTargetDirectory(candidate.mode)
       ? normalizeContextTargetDirectory(candidate.targetDirectory)
+      : null;
+    const targetSessionId = contextPanelModeKeepsTargetSession(candidate.mode)
+      ? normalizeContextTargetSessionId(candidate.targetSessionId)
       : null;
     const mode: ContextPanelMode = candidate.mode === 'diff' && !targetDirectory ? 'git' : candidate.mode;
     const dedupeKey = normalizeContextPanelTabDedupeKey(
@@ -258,6 +274,7 @@ export const sanitizeContextPanelTabs = (tabs: unknown): ContextPanelTab[] => {
       mode,
       targetPath,
       targetDirectory,
+      targetSessionId,
       dedupeKey,
       label: normalizeContextTabLabel(typeof candidate.label === 'string' ? candidate.label : null),
       sessionTitleFallback: normalizeContextTabLabel(typeof candidate.sessionTitleFallback === 'string' ? candidate.sessionTitleFallback : null),
@@ -269,6 +286,7 @@ export const sanitizeContextPanelTabs = (tabs: unknown): ContextPanelTab[] => {
         mode,
         typeof candidate.ownerSessionId === 'string' ? candidate.ownerSessionId : null,
       ),
+      usesUserLogins: mode === 'browser' && candidate.usesUserLogins === true,
       touchedAt: typeof candidate.touchedAt === 'number' && Number.isFinite(candidate.touchedAt)
         ? candidate.touchedAt
         : Date.now(),

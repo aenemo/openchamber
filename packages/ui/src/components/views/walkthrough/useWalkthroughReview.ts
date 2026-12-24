@@ -156,6 +156,7 @@ export const useWalkthroughReview = ({ directory, target, visible, needsSourceSe
   const blockedReason = entry.error?.code === 'context-too-small'
     || entry.error?.code === 'structured-output-unsupported'
     || entry.error?.code === 'no-model'
+    || entry.error?.code === 'trust-required'
     || entry.error?.code === 'empty-diff'
     || entry.error?.code === 'only-generated'
     || entry.error?.code === 'output-exhausted'
@@ -171,6 +172,7 @@ export const useWalkthroughReview = ({ directory, target, visible, needsSourceSe
     ? {
       reason: blockedReason,
       model: entry.error?.model ?? entry.readiness?.model,
+      directory: blockedBy?.directory,
       requiredChars: blockedBy?.requiredChars,
       availableChars: blockedBy?.availableChars,
     }
@@ -182,6 +184,17 @@ export const useWalkthroughReview = ({ directory, target, visible, needsSourceSe
 
   const generateDisabled = needsSourceSelection || !activeModel || Boolean(entry.readiness && !entry.readiness.ready);
 
+  const regenerateBlocked = view && !blocked && entry.status === 'ready' && entry.readiness && !entry.readiness.ready
+    && entry.readiness.reason && entry.readiness.reason !== 'no-provider-login'
+    ? {
+      reason: entry.readiness.reason,
+      model: entry.readiness.model,
+      directory: entry.readiness.directory,
+      requiredChars: entry.readiness.requiredChars,
+      availableChars: entry.readiness.availableChars,
+    }
+    : undefined;
+
   const handleGenerate = useCallback(
     (force: boolean) => {
       if (generateDisabled) return;
@@ -192,8 +205,8 @@ export const useWalkthroughReview = ({ directory, target, visible, needsSourceSe
 
   const cancel = useCallback(() => cancelGeneration(directory, target), [cancelGeneration, directory, target]);
   const retry = useCallback(() => {
-    void load(directory, target, { providerID: composerProviderId, modelID: composerModelId });
-  }, [composerModelId, composerProviderId, directory, load, target]);
+    void load(directory, target, { language: activeLanguage, providerID: composerProviderId, modelID: composerModelId });
+  }, [activeLanguage, composerModelId, composerProviderId, directory, load, target]);
   const switchToSavedModel = useCallback(() => {
     selectModelInStore(directory, target, null);
     retry();
@@ -216,6 +229,7 @@ export const useWalkthroughReview = ({ directory, target, visible, needsSourceSe
     showStages,
     stageProgress,
     blocked,
+    regenerateBlocked,
     errorMessage,
     languageMissing,
     modelMissing,

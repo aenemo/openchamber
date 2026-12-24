@@ -3,7 +3,7 @@ import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import {
   GLOBAL_IDENTITY_ID,
   activeIdentityFor,
-  isSshRemoteUrl,
+  isSshRemoteUrl, accountReachesRemote,
   proposeIdentityForHost,
   instanceSshHostsFrom,
   remoteTraits, repositoryRemoteTraits,
@@ -34,7 +34,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useDirectoryStore } from '@/stores/useDirectoryStore';
 import { useProjectsStore } from '@/stores/useProjectsStore';
-import { browseListMemory, getBrowseParentPath, initialBrowseQuery, initialBrowseQueryForFolder, isRootedBrowseQuery, joinBrowsePath, projectBrowsePlaces, resolveBrowseQuery, trimTrailingSeparators } from './directoryExplorerStart';
+import { browseListMemory, getBrowseParentPath, initialBrowseQueryForFolder, isRootedBrowseQuery, joinBrowsePath, projectBrowsePlaces, resolveBrowseQuery, trimTrailingSeparators } from './directoryExplorerStart';
 import { getDirectoryPickerLabelKey } from './directoryExplorerLabels';
 import { useOpenCodeProjects } from './project-import/useOpenCodeProjects';
 import { formatShortcutForDisplay } from '@/lib/shortcuts';
@@ -432,7 +432,7 @@ export const DirectoryExplorerDialog: React.FC<DirectoryExplorerDialogProps> = (
     if (!selectedGitIdentity) return null;
     const https = cloneRemoteUrl.trim().startsWith('https://');
     const transport = identityTransport(selectedGitIdentity);
-    if (transport === 'account' && selectedGitIdentity.account && https) {
+    if (transport === 'account' && selectedGitIdentity.account && accountReachesRemote(selectedGitIdentity.account.instance, cloneRemoteUrl)) {
       return { transportMode: 'managed', credentialAccount: selectedGitIdentity.account };
     }
     if (transport === 'ssh' && selectedGitIdentity.sshCredentialId && isSshRemoteUrl(cloneRemoteUrl)) {

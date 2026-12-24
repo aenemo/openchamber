@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 
 import type { AttachedFile } from '@/stores/types/sessionTypes';
+import { useInputStore } from '@/sync/input-store';
 import { createInputHistorySubmission, type InputHistoryAttachment, type InputHistoryEntry } from '@/stores/useInputHistoryStore';
 
 import {
   buildChatInputHistorySubmissions,
+  buildComposerHistoryValues,
   buildInputHistoryNavigatorIdentity,
   mapInputHistoryEntriesToValues,
   mergeSessionInputHistory,
@@ -22,6 +24,23 @@ const ATTACHMENT: AttachedFile = {
 };
 
 describe('buildChatInputHistorySubmissions', () => {
+  test('recalls queued pages in place without saving their document or send marker', () => {
+    const page = { kind: 'shared-page' as const, marker: '[Page aaaa1234]', receivedId: 'rp_1', title: 'Plan', host: 'relay.test', opened: true };
+    const submissions = buildChatInputHistorySubmissions({
+      inputMode: 'normal',
+      queuedMessages: [{
+        content: 'Read [Page aaaa1234] please',
+        context: [{ kind: 'context', text: 'private document', metadata: { openchamberContext: page } }],
+      }],
+      composerText: '', composerAttachments: [], includeComposer: false,
+    });
+    const [value] = mapInputHistoryEntriesToValues((submissions ?? []).map((entry) => ({ ...entry, submittedAt: 1 })));
+    expect(value.text).toBe('Read https://relay.test/p/rp_1 please');
+    expect(value.pages).toEqual([{ receivedId: 'rp_1', host: 'relay.test', title: 'Plan' }]);
+    expect(JSON.stringify(submissions)).not.toContain('private document');
+    expect(JSON.stringify(submissions)).not.toContain(page.marker);
+  });
+
   test('keeps raw queued submissions first and raw composer submission last', () => {
     const submissions = buildChatInputHistorySubmissions({
       inputMode: 'normal',
@@ -55,6 +74,21 @@ describe('buildChatInputHistorySubmissions', () => {
 });
 
 describe('mapInputHistoryEntriesToValues', () => {
+  test('recalling a large VS Code file keeps the short disk note on resend', () => {
+    const input = useInputStore.getState();
+    try {
+      input.addVSCodeFileAttachment('/repo/trace.log', 'trace.log', 30 * 1024 * 1024);
+      const [file] = input.getAttachedFiles();
+      const entry = createInputHistorySubmission('Read [trace.log]', [file]);
+      const [recalled] = mapInputHistoryEntriesToValues([{ ...entry, submittedAt: 1 }]);
+      expect(file.dataUrl.startsWith('data:text/plain;x-openchamber=path-note;')).toBe(true);
+      expect(recalled.attachments[0].dataUrl).toBe(file.dataUrl);
+      expect(recalled.attachments[0].vscodePath).toBe('/repo/trace.log');
+    } finally {
+      input.clearAttachedFiles();
+    }
+  });
+
   test('keeps chronological order and materializes supported attachments', () => {
     const entries: InputHistoryEntry[] = [
       {
@@ -170,5 +204,65 @@ describe('mergeSessionInputHistory', () => {
 
     expect(values.map((value) => value.text)).toEqual(['first', 'second', 'reverted', 'fourth']);
     expect(values[1]?.attachments[0]?.filename).toBe('server.txt');
+  });
+});
+
+describe('buildComposerHistoryValues', () => {
+  const entry = (text: string, submittedAtMs: number): InputHistoryEntry => ({
+    text,
+    attachmentKeys: [],
+    restorableAttachments: [],
+    submittedAt: submittedAtMs * 1000,
+  });
+
+  test('browses only shell commands in shell mode', () => {
+    const values = buildComposerHistoryValues({
+      inputMode: 'shell',
+      scope: 'session',
+      prompts: [{ text: 'explain this repo', createdAt: 10 }],
+      commands: [{ text: 'git status', createdAt: 20 }, { text: 'bun test', createdAt: 30 }],
+      entries: [entry('pwd', 25)],
+    });
+
+    expect(values.map((value) => value.text)).toEqual(['git status', 'bun test']);
+    expect(values[0]?.attachments).toEqual([]);
+  });
+
+  test('browses only prompts in normal mode', () => {
+    const values = buildComposerHistoryValues({
+      inputMode: 'normal',
+      scope: 'session',
+      prompts: [{ text: 'explain this repo', createdAt: 10 }],
+      commands: [{ text: 'git status', createdAt: 20 }],
+      entries: [entry('pwd', 25)],
+    });
+
+    expect(values.map((value) => value.text)).toEqual(['explain this repo', 'pwd']);
+  });
+
+  test('skips old empty history entries but keeps a restorable file in both scopes', () => {
+    const file = { ...entry('', 30), restorableAttachments: [{
+      key: 'server-file', source: 'file-url' as const, filename: 'notes.txt',
+      mimeType: 'text/plain', size: 12, reference: '/repo/notes.txt',
+    }] };
+    for (const scope of ['session', 'global'] as const) {
+      const values = buildComposerHistoryValues({
+        inputMode: 'normal', scope, prompts: [{ text: '   ', createdAt: 10 }], commands: [],
+        entries: [entry('first', 10), entry('', 20), file, entry('last', 40)],
+      });
+      expect(values.map((value) => value.text || value.attachments[0]?.filename)).toEqual(['first', 'notes.txt', 'last']);
+    }
+  });
+
+  test('keeps the global scope prompt bucket unchanged', () => {
+    const values = buildComposerHistoryValues({
+      inputMode: 'normal',
+      scope: 'global',
+      prompts: [{ text: 'explain this repo', createdAt: 10 }],
+      commands: [{ text: 'git status', createdAt: 20 }],
+      entries: [entry('pwd', 25)],
+    });
+
+    expect(values.map((value) => value.text)).toEqual(['pwd']);
   });
 });

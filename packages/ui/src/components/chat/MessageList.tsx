@@ -1,5 +1,4 @@
 import React from 'react';
-import type { LegendListRef } from '@legendapp/list/react';
 
 import { useUIStore } from '@/stores/useUIStore';
 import { FadeInDisabledProvider } from './message/FadeInOnReveal';
@@ -9,16 +8,29 @@ import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import type { ChatMessageEntry } from './lib/turns/types';
 import { LiveTailSource } from './timeline/LiveTailSource';
 import { createLiveTailStore } from './timeline/liveTailStore';
-import { TimelineList } from './timeline/TimelineList';
+import { RowsSnapshot } from './timeline/RowsSnapshot';
 import { useStableEvent } from './timeline/useStableEvent';
 import { useTurnExpansion } from './timeline/useTurnExpansion';
 import { useDisplayMessages } from './timeline/useDisplayMessages';
 import { useTimelineRows } from './timeline/useTimelineRows';
 import { useApprovalFooter } from './timeline/useApprovalFooter';
 import { useUserSendAnimation } from './timeline/useUserSendAnimation';
-import { useTimelineListBinding } from './timeline/useTimelineListBinding';
 import { useTimelineRowIndexes } from './timeline/useTimelineRowIndexes';
+import { useFoldMotion } from '@/hooks/useFoldMotion';
+import { useScrollHoverPause } from '@/hooks/useScrollHoverPause';
+import { findUnreadReplyRow } from './lib/turns/unreadReply';
+import { toggleFromShown } from './lib/turns/stepExpansion';
 import { useMessageListHandle } from './timeline/useMessageListHandle';
+import { useTranscriptList } from '@/hooks/useTranscriptList';
+import { DelegatedTooltip } from '@/components/ui/row-tooltip';
+import { IslandHost } from './engine/native/IslandHost';
+import { SubagentHistoryContext } from './message/parts/toolRow/subagentChildSession';
+import { projectSubagentHistory, type SubagentHistory } from '@/lib/opencode/subagent-run';
+import { TranscriptSelectionMenu } from './engine/native/TranscriptSelectionMenu';
+import { IslandHub } from './engine/native/islandHub';
+import { useNativeContext } from './engine/native/useNativeContext';
+import type { TimelineListHandle } from '@/hooks/useChatTimelineScroll';
+import type { RowsMotionIntent } from './engine/rowMotion';
 import type {
     ListMetrics,
     MessageListHandle,
@@ -31,6 +43,7 @@ export type { MessageListHandle } from './timeline/types';
 interface MessageListProps {
     sessionKey: string;
     messages: ChatMessageEntry[];
+    subagentHistory?: SubagentHistory;
     sessionIsWorking?: boolean;
     activeStreamingMessageId?: string | null;
     activeStreamingPhase?: StreamPhase | null;
@@ -38,20 +51,21 @@ interface MessageListProps {
     isLoadingOlder: boolean;
     scrollToBottom?: () => void;
     directory?: string;
-    registerList?: (list: LegendListRef | null) => void;
+    registerList?: (list: TimelineListHandle | null) => void;
     endPinningReleased?: boolean;
-    composerOverlayHeight?: number;
     onIsAtEndChange?: (isAtEnd: boolean) => void;
     onListMetricsChange?: (metrics: ListMetrics) => void;
     onTimelineDataChange?: () => void;
     listHeader?: React.ReactNode;
     listFooter?: React.ReactNode;
     scrollContainerProps?: TimelineScrollContainerProps;
+    stickyUserHeader?: boolean;
 }
 
 const MessageList = React.forwardRef<MessageListHandle, MessageListProps>(({
     sessionKey,
-    messages,
+    messages: sourceMessages,
+    subagentHistory,
     sessionIsWorking = false,
     activeStreamingMessageId = null,
     activeStreamingPhase = null,
@@ -60,22 +74,21 @@ const MessageList = React.forwardRef<MessageListHandle, MessageListProps>(({
     directory,
     registerList,
     endPinningReleased = false,
-    composerOverlayHeight = 0,
     onIsAtEndChange,
     onListMetricsChange,
     onTimelineDataChange,
     listHeader,
     listFooter,
     scrollContainerProps,
+    stickyUserHeader: stickyUserHeaderProp,
 }, ref) => {
     streamPerfMark('react.message_list_render');
     streamPerfCount('ui.message_list.render');
-    const activityRenderMode = useUIStore((state) => state.activityRenderMode);
     const showTurnChangedFiles = useUIStore((state) => state.showTurnChangedFiles);
     const showReasoningTraces = useUIStore((state) => state.showReasoningTraces);
     const collapsibleThinkingBlocks = useUIStore((state) => state.collapsibleThinkingBlocks);
-    const stickyUserHeader = useUIStore((state) => state.stickyUserHeader);
-    const defaultActivityExpanded = activityRenderMode === 'summary';
+    const stickyUserHeaderSetting = useUIStore((state) => state.stickyUserHeader);
+    const stickyUserHeader = stickyUserHeaderProp ?? stickyUserHeaderSetting;
     const reviewTransferDirection = useGlobalSessionsStore((state) => {
         return state.reviewTransferBySessionId.get(sessionKey) ?? null;
     });
@@ -83,48 +96,50 @@ const MessageList = React.forwardRef<MessageListHandle, MessageListProps>(({
         scrollToBottom?.();
     });
 
-    const { turnExpansion, toggleTurnActivity, expandTurnActivity } = useTurnExpansion(activityRenderMode);
+    const { turnExpansion, toggleTurnActivity, expandTurnActivity } = useTurnExpansion();
+    const { messages, reports } = React.useMemo(() => subagentHistory
+        ? { messages: sourceMessages, reports: subagentHistory }
+        : projectSubagentHistory(sourceMessages), [sourceMessages, subagentHistory]);
     const { baseDisplayMessages, displayMessages } = useDisplayMessages(
         messages,
         sessionKey,
         directory,
         retryOverlay,
     );
-    const { projection, allEntries, trailingStreamingEntry, rows, stickyRowIndices } = useTimelineRows(sessionKey, displayMessages, {
+    const { allEntries, trailingStreamingEntry, rows, stickyRowIndices, unreadSince, expandedTurns } = useTimelineRows(sessionKey, displayMessages, {
         showTurnChangedFiles,
         showReasoningTraces,
         stickyUserHeader,
-        defaultActivityExpanded,
-        keepActivityText: activityRenderMode === 'text',
+        sessionIsWorking,
+        directory,
         turnExpansion,
     });
     const footerWithApprovals = useApprovalFooter(sessionKey, directory, baseDisplayMessages, trailingStreamingEntry, listFooter);
 
     const [liveTail] = React.useState(createLiveTailStore);
-    const {
-        listRef,
-        handleRegisterList,
-        stableIsAtEndChange,
-        stableTimelineDataChange,
-        stableListMetricsChange,
-    } = useTimelineListBinding({ registerList, onIsAtEndChange, onTimelineDataChange, onListMetricsChange });
+    const listRef = React.useRef<TimelineListHandle | null>(null);
+    const motionRef = React.useRef<((intent: RowsMotionIntent) => void) | null>(null);
     const { shouldAnimateUserMessage, onUserAnimationConsumed } = useUserSendAnimation(sessionKey, messages);
 
     const indexes = useTimelineRowIndexes(rows, allEntries);
+    const expandedTurnsRef = React.useRef(expandedTurns);
+    expandedTurnsRef.current = expandedTurns;
     useMessageListHandle(ref, {
         sessionKey,
         listRef,
         rows,
-        projection,
-        defaultActivityExpanded,
         indexes,
-        expandTurnActivity,
+        expandTurnActivity: React.useCallback((key: string) => expandedTurnsRef.current.get(key) !== true && expandTurnActivity(key), [expandTurnActivity]),
+        unreadReply: React.useMemo(() => findUnreadReplyRow(allEntries, rows, unreadSince, sessionIsWorking), [allEntries, rows, sessionIsWorking, unreadSince]),
     });
+
+    const toggleShownStep = useStableEvent((key: string, options?: { open?: boolean; deep?: boolean }) => toggleTurnActivity(key, toggleFromShown(rows, expandedTurns, key, options)));
+    const { toggle: toggleWithMotion, captureSelfClosing } = useFoldMotion(listRef, motionRef, toggleShownStep);
 
     const rowContext = React.useMemo(() => ({
         scrollToBottom: stableScrollToBottom,
-        turnExpansion,
-        onToggleTurnActivity: toggleTurnActivity,
+        turnExpansion: expandedTurns,
+        onToggleTurnActivity: toggleWithMotion,
         shouldAnimateUserMessage,
         onUserAnimationConsumed,
         reviewTransferDirection,
@@ -142,32 +157,55 @@ const MessageList = React.forwardRef<MessageListHandle, MessageListProps>(({
         sessionIsWorking,
         shouldAnimateUserMessage,
         stableScrollToBottom,
-        toggleTurnActivity,
+        toggleWithMotion,
         trailingStreamingEntry?.key,
-        turnExpansion,
+        expandedTurns,
     ]);
+
+    const [hub] = React.useState(() => new IslandHub());
+    const nativeContext = useNativeContext(hub, sessionKey, directory);
+
+    const transcript = useTranscriptList({
+        sessionKey,
+        rows,
+        stickyRowIndices,
+        endPinningReleased,
+        showReasoningTraces,
+        collapsibleThinkingBlocks,
+        registerList,
+        onIsAtEndChange,
+        onListMetricsChange,
+        onTimelineDataChange,
+        listRef,
+        motionRef,
+        hub,
+        rowContext,
+        nativeContext,
+    });
+
+    useScrollHoverPause(transcript.scroller);
+    const tooltipRoot = React.useMemo(() => ({ current: transcript.scroller }), [transcript.scroller]);
+    const onIslandsCommit = useStableEvent(() => {
+        if (transcript.scroller) onTimelineDataChange?.();
+    });
 
     return (
         <FadeInDisabledProvider disabled>
+            <RowsSnapshot rows={rows} onBeforeChange={captureSelfClosing} />
             <LiveTailSource entry={trailingStreamingEntry} directory={directory}
                 showTurnChangedFiles={showTurnChangedFiles} store={liveTail} />
-            <TimelineList
-                key={sessionKey}
-                rows={rows}
-                stickyRowIndices={stickyRowIndices}
-                registerList={handleRegisterList}
-                composerOverlayHeight={composerOverlayHeight}
-                onIsAtEndChange={stableIsAtEndChange}
-                onListMetricsChange={stableListMetricsChange}
-                onTimelineDataChange={stableTimelineDataChange}
-                listHeader={listHeader}
-                listFooter={footerWithApprovals}
-                scrollContainerProps={scrollContainerProps}
-                rowContext={rowContext}
-                endPinningReleased={endPinningReleased}
-                showReasoningTraces={showReasoningTraces}
-                collapsibleThinkingBlocks={collapsibleThinkingBlocks}
-            />
+            <div ref={transcript.setScroller} {...scrollContainerProps} data-transcript="">
+                <div className="oc-transcript-content">
+                    <div ref={transcript.setHeader}>{listHeader}</div>
+                    <div ref={transcript.setList} />
+                    <div ref={transcript.setFooter} data-list-row="footer">{footerWithApprovals}</div>
+                </div>
+                <SubagentHistoryContext.Provider value={reports}>
+                    <IslandHost hub={hub} onCommit={onIslandsCommit} />
+                </SubagentHistoryContext.Provider>
+                <DelegatedTooltip containerRef={tooltipRoot} />
+                <TranscriptSelectionMenu scroller={transcript.scroller} sessionKey={sessionKey} />
+            </div>
         </FadeInDisabledProvider>
     );
 });

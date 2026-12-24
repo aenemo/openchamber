@@ -4,6 +4,8 @@ import path from 'path';
 import { z } from 'zod';
 
 import { createMessageId, escapeAttribute } from '../dispatch-results/runtime.js';
+import { createHubSubscription } from '../event-stream/hub-subscription.js';
+import { formatSyntheticConflictWarning, sendSyntheticWithConflictRecovery } from '../opencode/synthetic-conflict.js';
 import { OpenChamberControlError, controlErrorFields } from './error.js';
 import { readPageAnswer } from './render-page.js';
 import type { PrWatchEventHub } from '../pr-watch/runtime.js';
@@ -29,6 +31,7 @@ const pageSchema = z.object({
   callId: z.string().min(1),
   directory: z.string().min(1).nullable(),
   title: z.string(),
+  field: z.enum(['html', 'ui']).catch('ui'),
   question: z.string().catch(''),
   questionCaptured: z.enum(['static-text', 'truncated', 'none']).optional().catch(undefined),
   openedAt: z.number().finite().nonnegative(),
@@ -47,6 +50,7 @@ export interface LaterPageInput {
   sessionId: string;
   callId: string;
   title: string;
+  field: 'html' | 'ui';
   question?: string;
   questionCaptured?: z.infer<typeof pageSchema>['questionCaptured'];
   directory?: string | null | undefined;
@@ -96,11 +100,17 @@ const buildLaterAnswerMessage = (page: LaterPage) => {
     ]
     : answer.reason === 'declined'
       ? ['The user declined to answer a page you showed earlier with answerLater.', shown, "Don't choose for them and don't ask the same question again."]
-      : [
-        'The chat could not draw a page you showed earlier with answerLater, so the user saw its source instead of fields. errors are the parser\'s.',
-        { ...shown, errors: answer.errors ?? [] },
-        'Fix the program from the errors and show it again.',
-      ];
+      : page.field === 'html'
+        ? [
+          'The script of a page you showed earlier with answerLater threw before the page showed anything to answer with, so the user saw an empty page. errors are what it threw.',
+          { ...shown, errors: answer.errors ?? [] },
+          'Fix the script from the errors and show the page again.',
+        ]
+        : [
+          'The chat could not draw a page you showed earlier with answerLater, so the user saw its source instead of fields. errors are the parser\'s.',
+          { ...shown, errors: answer.errors ?? [] },
+          'Fix the program from the errors and show it again.',
+        ];
   const outcome = answer.answered ? 'answered' : answer.reason;
   const excerpt = shown.questionCaptured
     ? ` page may be only part of what the user saw (questionCaptured: static-text means text the page's scripts wrote is missing, truncated that it was cut, none that no text was found), so don't assume what it asked beyond it.`
@@ -143,12 +153,16 @@ export function createLaterPages({
   let revision = 0;
   let loadPromise: Promise<void> | null = null;
   let writePromise = Promise.resolve();
+  let stopped = false;
+  const hub = createHubSubscription();
   const deliveryTimers = new Map<string, NodeJS.Timeout>();
   const delivering = new Set<string>();
   const deliveryFailures = new Map<string, number>();
+  const undeliveredPages = new WeakSet<LaterPage>();
+  const rotatedConflicts = new WeakSet<LaterPage>();
 
   const pagesOf = (sessionId: string) => Array.from(pages.values()).filter((page) => page.sessionId === sessionId);
-  const publicPage = (page: LaterPage) => toPublicPage(page, Boolean(page.messageID) && deliveryFailures.has(keyOf(page.sessionId, page.callId)));
+  const publicPage = (page: LaterPage) => toPublicPage(page, Boolean(page.messageID) && undeliveredPages.has(page));
 
   const readFile = async () => {
     let raw;
@@ -231,9 +245,9 @@ export function createLaterPages({
     return run;
   };
 
-  const snapshot = () => ({ revision, pages: Array.from(pages.values(), publicPage) });
+  const snapshot = (sessionId?: string) => ({ revision, pages: Array.from(sessionId ? pagesOf(sessionId) : pages.values(), publicPage) });
 
-  const open = async ({ sessionId, callId, title, question = '', questionCaptured, directory }: LaterPageInput) => {
+  const open = async ({ sessionId, callId, title, field, question = '', questionCaptured, directory }: LaterPageInput) => {
     const key = keyOf(sessionId, callId);
     try {
       await mutate(() => {
@@ -244,7 +258,7 @@ export function createLaterPages({
           throw new OpenChamberControlError(`${MAX_PAGES} pages already wait for a later answer; ask in text`, 409);
         }
         if (evicted) pages.delete(keyOf(evicted.sessionId, evicted.callId));
-        pages.set(key, { sessionId, callId, directory: directory || null, title, question, ...(questionCaptured && { questionCaptured }), openedAt: now(), answer: null, answeredAt: null, messageID: null });
+        pages.set(key, { sessionId, callId, directory: directory || null, title, field, question, ...(questionCaptured && { questionCaptured }), openedAt: now(), answer: null, answeredAt: null, messageID: null });
         return () => {
           pages.delete(key);
           if (evicted) pages.set(keyOf(evicted.sessionId, evicted.callId), evicted);
@@ -283,6 +297,7 @@ export function createLaterPages({
   };
 
   const arm = (key: string, delayMs: number) => {
+    if (stopped || !hub.isConnected()) return;
     const existing = deliveryTimers.get(key);
     if (existing) timers.clearTimeout(existing);
     const timer = timers.setTimeout(() => {
@@ -303,9 +318,11 @@ export function createLaterPages({
   }, [page.sessionId]);
 
   const retry = (key: string, page: LaterPage, reason: ControlErrorFields['message']) => {
+    if (stopped) return;
     const count = (deliveryFailures.get(key) ?? 0) + 1;
     deliveryFailures.set(key, count);
-    if (count === 1) {
+    if (!undeliveredPages.has(page)) {
+      undeliveredPages.add(page);
       revision += 1;
       broadcast([page.sessionId]);
     }
@@ -322,7 +339,20 @@ export function createLaterPages({
     return Promise.race([read, timedOut]).then((state) => (state === 'archived' || state === 'active' ? state : 'unknown'));
   };
 
+  const rotateMessageId = async (key: string, page: LaterPage, expected: string): Promise<string | null> => {
+    const next = createMessageId(now());
+    const changed = await mutate(() => {
+      if (pages.get(key) !== page || page.messageID !== expected) return null;
+      page.messageID = next;
+      return () => {
+        if (page.messageID === next) page.messageID = expected;
+      };
+    }, []);
+    return changed && pages.get(key) === page && page.messageID === next ? next : null;
+  };
+
   async function deliver(key: string) {
+    if (stopped || !hub.isConnected()) return;
     const page = pages.get(key);
     if (!page?.messageID) {
       deliveryFailures.delete(key);
@@ -332,33 +362,63 @@ export function createLaterPages({
     delivering.add(key);
     try {
       const archive = await readArchive(page.sessionId);
+      if (stopped || !hub.isConnected()) return;
       if (archive === 'unknown') {
         retry(key, page, 'the archive state of the session could not be read');
         return;
       }
-      const response = await fetchImpl(buildOpenCodeUrl(`/api/session/${encodeURIComponent(page.sessionId)}/synthetic`, ''), {
-        method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...getOpenCodeAuthHeaders() },
-        body: JSON.stringify({ id: page.messageID, ...buildLaterAnswerMessage(page), delivery: 'steer', resume: archive === 'active' }),
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      }).catch((error) => ({ ok: false, status: 0, error, body: undefined }));
-      await response.body?.cancel?.().catch(() => undefined);
-      if (!response.ok && response.status !== 409 && response.status !== 404) {
-        retry(key, page, controlErrorFields('error' in response ? response.error : undefined)?.message ?? `OpenCode answered ${response.status}`);
-        return;
+      const message = buildLaterAnswerMessage(page);
+      const sendAnswer = async (id: string) => {
+        const response = await fetchImpl(buildOpenCodeUrl(`/api/session/${encodeURIComponent(page.sessionId)}/synthetic`, ''), {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...getOpenCodeAuthHeaders() },
+          body: JSON.stringify({ id, ...message, delivery: 'steer', resume: archive === 'active' }),
+          signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        });
+        await response.body?.cancel?.().catch(() => undefined);
+        if (!response.ok) throw Object.assign(new Error(`OpenCode answered ${response.status}`), { status: response.status });
+      };
+      try {
+        const outcome = await sendSyntheticWithConflictRecovery(page.messageID, {
+          now,
+          isCurrent: () => !stopped && pages.get(key) === page,
+          send: sendAnswer,
+          rotateId: rotatedConflicts.has(page)
+            ? undefined
+            : async (conflictingId) => {
+              const replacement = await rotateMessageId(key, page, conflictingId);
+              if (replacement) rotatedConflicts.add(page);
+              return replacement;
+            },
+          onConflict: (event) => warn(formatSyntheticConflictWarning('render.page', { sessionID: page.sessionId, entityId: page.callId }, event)),
+        });
+        if (outcome === 'aborted') return;
+      } catch (error) {
+        const fields = controlErrorFields(error);
+        if (fields?.status !== 404) {
+          retry(key, page, fields?.message ?? String(error));
+          return;
+        }
       }
       deliveryFailures.delete(key);
-      await markDelivered(page).catch((error) => retry(key, page, `the delivery could not be saved: ${controlErrorFields(error)?.message ?? error}`));
+      try {
+        await markDelivered(page);
+        undeliveredPages.delete(page);
+      } catch (error) {
+        retry(key, page, `the delivery could not be saved: ${controlErrorFields(error)?.message ?? error}`);
+      }
     } finally {
       delivering.delete(key);
     }
   }
 
   const deliverPending = () => {
+    if (stopped || !hub.isConnected()) return;
     for (const [key, page] of pages) if (page.messageID) arm(key, 0);
   };
 
   const processPayload = (payload: Parameters<typeof deletedEventSchema.safeParse>[0]) => {
+    if (stopped) return;
     const deleted = parse(deletedEventSchema, payload);
     if (!deleted) return;
     const { sessionID } = deleted.properties;
@@ -373,18 +433,24 @@ export function createLaterPages({
   };
 
   const start = (globalEventHub: PrWatchEventHub | null | undefined) => {
-    const unsubscribeEvent = globalEventHub?.subscribeEvent((event) => {
-      for (const payload of event?.translated?.() ?? []) processPayload(payload);
-    });
-    const unsubscribeStatus = globalEventHub?.subscribeStatus((status) => {
-      if (status?.type === 'connect') deliverPending();
+    stopped = false;
+    const unsubscribe = hub.attach(globalEventHub, {
+      onPayload: processPayload,
+      onConnect: () => {
+        deliveryFailures.clear();
+        deliverPending();
+      },
     });
     void load().then(deliverPending).catch((error) => warn('[render.page] failed to load later pages:', controlErrorFields(error)?.message ?? error));
-    return () => {
-      unsubscribeEvent?.();
-      unsubscribeStatus?.();
-    };
+    return unsubscribe;
   };
 
-  return { load, snapshot, open, answer, processPayload, start, flush: () => writePromise };
+  const stop = () => {
+    stopped = true;
+    hub.stop();
+    for (const timer of deliveryTimers.values()) timers.clearTimeout(timer);
+    deliveryTimers.clear();
+  };
+
+  return { load, snapshot, open, answer, processPayload, start, stop, flush: () => writePromise };
 }

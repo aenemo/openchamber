@@ -1,6 +1,12 @@
 import { describe, expect, test, beforeEach, afterEach, mock } from "bun:test"
+import { execFileSync } from "node:child_process"
+import fsPromises from "node:fs/promises"
+import os from "node:os"
+import nodePath from "node:path"
+import { checkRevertRestorePaths } from "../../../web/server/lib/fs/reverted-folders"
 import type { PermissionRequest } from "@/types/permission"
 import type { WorktreeMetadata } from "@/types/worktree"
+import type { MessagePage } from "@/lib/opencode/client"
 import type { FormRequest } from "@/lib/opencode/model"
 import type { InputState } from "./input-store"
 
@@ -22,7 +28,9 @@ const sessionMessageRecords = new Map<string, Array<{ info: Message; parts: Part
 let sessionMessageRead: ((sessionID: string, messageID: string) => { info: Message; parts: Part[] } | Promise<{ info: Message; parts: Part[] }>) | null = null
 // Optional cursor pages for getSessionMessages: the request's cursor selects
 // the page by index, so a paged lookup can be pinned without the flat records.
-let cursorMessagePages: Array<{ items: Array<{ info: Message; parts: Part[] }>; cursor: { next?: string } }> | null = null
+let cursorMessagePages: Array<MessagePage | Error> | null = null
+// Runs once a page is read and before it is returned, so the server can change while the reply is held.
+let afterMessagePageRead: (() => void) | null = null
 const sessionRecords = new Map<string, Session>()
 // Records the server returns for a session no sync store holds, so a test can
 // shape the cache-miss read without the lookup chain finding the record.
@@ -31,8 +39,11 @@ const failingRevertSessionIds = new Set<string>()
 // Stages that reach the server and then reject, as when the response is lost.
 const lostStageResponseSessionIds = new Set<string>()
 let sessionReadErrorOnce: Error | null = null
+let conversationOnlyRewindSupport: boolean | "legacy" | 404 | undefined = true
 let stageRevertGate: Promise<void> | null = null
 const stageRevertGates = new Map<string, Promise<void>>()
+const restorePaths = new Map<string, string[]>()
+let restoreWorkspaceFiles: ((sessionId: string) => Promise<void>) | undefined
 let messageReadGate: Promise<void> | null = null
 let refreshGate: Promise<void> | null = null
 let refreshStarted = false
@@ -47,6 +58,8 @@ let sessionForkError: Error | null = null
 let beforeSessionForkResolve: (() => void) | null = null
 const selectedSessions: Array<{ sessionId: string | null; directoryHint?: string | null }> = []
 let beforeSessionDeleteResolve: ((sessionId: string) => void) | null = null
+const sessionDeleteGates = new Map<string, Promise<void>>()
+let afterGlobalRemove: (() => void) | null = null
 // Lets a test switch runtime while a session read is in flight.
 let beforeSessionGetResolve: (() => void) | null = null
 const sessionMoveErrorsById = new Map<string, Error>()
@@ -135,6 +148,8 @@ mock.module("@/lib/opencode/client", () => ({
       replyCalls.push({ method: "session.messages", params: { sessionID: sessionId, directory, limit: options?.limit, cursor: options?.cursor } })
       await messageReadGate
       const page = cursorMessagePages ? cursorMessagePages[Number(options?.cursor ?? "0")] : undefined
+      afterMessagePageRead?.()
+      if (page instanceof Error) throw page
       if (page) return page
       return { items: sessionMessageRecords.get(sessionId) ?? [], cursor: {} }
     }),
@@ -147,6 +162,7 @@ mock.module("@/lib/opencode/client", () => ({
       // Lets a test switch runtime while the delete is in flight, so the action
       // observes the change only after awaiting (or catching) the response.
       beforeSessionDeleteResolve?.(sessionId)
+      await sessionDeleteGates.get(sessionId)
       if (sessionDeleteError) throw sessionDeleteError
       return true
     }),
@@ -165,6 +181,10 @@ mock.module("@/lib/opencode/client", () => ({
       replyCalls.push({ method: "session.abort", params: { sessionID: sessionId, directory } })
       return true
     }),
+    readRevertRestorePaths: mock(async (sessionId: string, _messageId: string | null, directory: string) => ({
+      directory,
+      files: restorePaths.get(sessionId) ?? [],
+    })),
     stageRevert: mock(async (sessionId: string, messageId: string, options?: { directory?: string | null }) => {
       replyCalls.push({
         method: "session.revert.stage",
@@ -173,6 +193,7 @@ mock.module("@/lib/opencode/client", () => ({
       await stageRevertGate
       await stageRevertGates.get(sessionId)
       if (failingRevertSessionIds.has(sessionId)) throw new Error("session.revert.stage failed (500): rejected")
+      await restoreWorkspaceFiles?.(sessionId)
       // Mirror the server: staging records the marker on the session, which is
       // what the action re-reads through `getSession` afterwards.
       const record = sessionRecords.get(sessionId)
@@ -202,11 +223,11 @@ mock.module("@/lib/opencode/client", () => ({
       sessionId: string,
       requestId: string,
       reply: string,
-      options?: { directory?: string | null },
+      options?: { directory?: string | null; message?: string },
     ) => {
       replyCalls.push({
         method: "permission.reply",
-        params: { sessionID: sessionId, requestID: requestId, reply, directory: options?.directory },
+        params: { sessionID: sessionId, requestID: requestId, reply, directory: options?.directory, message: options?.message },
       })
       if (permissionReplyError) throw permissionReplyError
       return true
@@ -239,6 +260,7 @@ mock.module("@/lib/opencode/client", () => ({
     }),
     cancelForm: mock(async (sessionId: string, formId: string, directory?: string | null, message?: string) => {
       replyCalls.push({ method: "form.cancel", params: { sessionID: sessionId, formID: formId, directory, message } })
+      formReplyGate?.()
       if (formCancelError) throw formCancelError
       return true
     }),
@@ -257,13 +279,19 @@ type ComposerSelectionState = {
   currentAgentName?: string
 }
 let configState: ComposerSelectionState = { currentProviderId: "", currentModelId: "" }
+let configConnected = true
+const configSubscribers = new Set<(state: { isConnected: boolean }) => void>()
+const setConfigConnected = (connected: boolean) => {
+  configConnected = connected
+  for (const listener of [...configSubscribers]) listener({ isConnected: connected })
+}
 // Agents listed in the folder catalog for the current test; empty by default
 // (nothing listed) so the unchanged-agent-not-in-catalog case passes through.
 let listedAgents: string[] = []
 mock.module("@/stores/useConfigStore", () => ({
   useConfigStore: {
     getState: () => ({
-      isConnected: true,
+      isConnected: configConnected,
       hasEverConnected: true,
       currentProviderId: configState.currentProviderId,
       currentModelId: configState.currentModelId,
@@ -271,8 +299,15 @@ mock.module("@/stores/useConfigStore", () => ({
       currentVariantSelection: { override: configState.variantOverride },
       currentAgentName: configState.currentAgentName,
     }),
+    subscribe: (listener: (state: { isConnected: boolean }) => void) => {
+      configSubscribers.add(listener)
+      return () => {
+        configSubscribers.delete(listener)
+      }
+    },
   },
   selectConfigAgentsForDirectory: () => listedAgents.map((id) => ({ id })),
+  selectProvidersForDirectory: () => [],
   selectCatalogLoadedForDirectory: () => true,
 }))
 
@@ -307,6 +342,7 @@ mock.module("./session-ui-store", () => ({
       },
       markSessionAsOpenChamberCreated: () => {},
       availableWorktreesByProject,
+      nestedSessionOwners: new Map(),
       setWorktreeMetadata: (sessionID: string, metadata: WorktreeMetadata | null, cwd?: string) => {
         worktreeMetadataCalls.push({ sessionID, metadata, cwd })
       },
@@ -462,8 +498,10 @@ mock.module("@/stores/useGlobalSessionsStore", () => ({
       archivedSessions: globalArchivedSessions,
       entityById: new Map([...globalActiveSessions, ...globalArchivedSessions].map((session) => [session.id, session])),
       hasLoaded: globalHasLoaded,
-      upsertSession: (session: unknown) => {
+      upsertSession: (session: Session) => {
         globalUpsertedSessions.push(session)
+        globalActiveSessions = globalActiveSessions.map((held) => (held.id === session.id ? session : held))
+        globalArchivedSessions.forEach((held, index) => { if (held.id === session.id) globalArchivedSessions[index] = session })
       },
       upsertSessions: (sessions: Session[]) => {
         globalUpsertedSessionBatches.push(sessions)
@@ -471,14 +509,43 @@ mock.module("@/stores/useGlobalSessionsStore", () => ({
       },
       removeSessions: (ids: Iterable<string>) => {
         globalRemovedSessionIds.push(...ids)
+        afterGlobalRemove?.()
       },
     }),
   },
 }))
 
 mock.module("@/lib/runtime-fetch", () => ({
-  runtimeFetch: async (path: string, init?: { body?: string }) => {
+  runtimeFetch: async (path: string, init?: { body?: string; directory?: string }) => {
+    if (path === "/api/version" || path === "/api/openchamber/node/version" || /^\/api\/spaces\/[^/]+\/version$/.test(path)) {
+      if (conversationOnlyRewindSupport === undefined) return new Response(null, { status: 503 })
+      if (conversationOnlyRewindSupport === 404) return new Response(null, { status: 404 })
+      const capabilities = conversationOnlyRewindSupport === true ? ["api.session-revert-conversation-only.v1"] : []
+      const compatibility = conversationOnlyRewindSupport === "legacy"
+        ? { capabilities }
+        : { capabilities, pendingCapabilities: [] }
+      return Response.json({ compatibility })
+    }
+    if (path === "/api/fs/reverted-folders/check-restore" && init?.directory) {
+      const files = JSON.parse(String(init.body)).files
+      return Response.json(await checkRevertRestorePaths(init.directory, files, { fsPromises, path: nodePath }))
+    }
     const payload = JSON.parse(String(init?.body ?? "{}"))
+    const conversation = /^\/api\/session\/([^/]+)\/revert\/conversation-only$/.exec(path)
+    if (conversation) {
+      const sessionID = decodeURIComponent(conversation[1])
+      const record = sessionRecords.get(sessionID)
+      if (!record) return new Response(null, { status: 404 })
+      const previous = payload.clear ? payload.messageID : payload.expectedMessageID
+      const partID = "openchamber:conversation-revert:v1"
+      if (previous && (record.revert?.partID !== partID || record.revert.messageID !== previous)) {
+        return new Response(null, { status: 409 })
+      }
+      const revert = { messageID: String(payload.messageID), partID, files: [] }
+      sessionRecords.set(sessionID, { ...record, revert: payload.clear ? undefined : revert })
+      openchamberRouteRequests.push({ path, body: payload })
+      return Response.json({ data: revert })
+    }
     openchamberRouteRequests.push({ path, body: payload })
     beforeArchiveRouteResolve?.(path)
     if (path.startsWith("/api/goals/objective/")) {
@@ -506,15 +573,20 @@ mock.module("@/lib/runtime-fetch", () => ({
   },
 }))
 
+const { serverCapabilities } = await import("@/lib/opencode/server-capabilities")
+
 mock.module("./global-session-status", () => ({
   useGlobalSessionStatusStore: {
     getState: () => ({
       statusById: new Map<string, { type: string }>(),
     }),
   },
+  applyGlobalSessionStatusSnapshot: () => {},
+  getDirectoryOwnedSessionIds: () => [],
 }))
 
 mock.module("./session-message-loader", () => ({
+  getInitialPageSize: () => 100,
   getImperativeSessionMessageLoader: () => ({
     invalidateSession: () => {},
     ensure: async () => {},
@@ -525,7 +597,6 @@ mock.module("./session-message-loader", () => ({
 }))
 
 mock.module("../lib/runtime-switch", () => ({
-  getRuntimeApiBaseUrl: () => "http://session-actions.test",
   getRuntimeKey: () => runtimeKey,
   captureRuntimeInstance: () => {
     const captured = runtimeKey
@@ -533,8 +604,12 @@ mock.module("../lib/runtime-switch", () => ({
     return () => captured === runtimeKey && generation === runtimeGeneration
   },
   switchRuntimeEndpoint: ({ runtimeKey: nextRuntimeKey }: { runtimeKey: string }) => {
+    const previousRuntimeKey = runtimeKey
     if (nextRuntimeKey !== runtimeKey) runtimeGeneration += 1
     runtimeKey = nextRuntimeKey
+    if (previousRuntimeKey !== nextRuntimeKey) {
+      globalThis.window?.dispatchEvent?.(new Event("openchamber:runtime-endpoint-changed"))
+    }
   },
   subscribeRuntimeEndpointWillChange: () => () => {},
   subscribeRuntimeEndpointChanged: () => () => {},
@@ -587,6 +662,7 @@ mock.module("./send-failure-classification", () => ({
 }))
 
 mock.module("@/lib/chatDirectories", () => ({
+  isChatDirectoryPath: () => false,
   deleteChatDirectory: async (directory: string) => {
     deletedChatDirectories.push(directory)
   },
@@ -612,15 +688,18 @@ mock.module("./sync-refs", () => ({
 
 import { AgentUnavailableError } from "@/lib/opencode/agent-unavailable-error"
 import { getRuntimeApiBaseUrl, getRuntimeKey, switchRuntimeEndpoint } from "@/lib/runtime-switch"
+import { useProjectsStore } from "@/stores/useProjectsStore"
 import { agentUnavailableFrom, isFormRequestNotFoundError } from "./form-request-error"
 import { INITIAL_STATE } from "./types"
 import type { State } from "./types"
 import type { DirectoryStore } from "./child-store"
-import type { Message, Metadata, Part, Session, SessionStatus, ToolPart } from "@/lib/opencode/model"
-import type { LinkedIssue } from "@/lib/linkedIssues"
+import type { AssistantMessage, Message, Metadata, Part, Session, SessionStatus, SyntheticMessage, ToolPart, UserMessage } from "@/lib/opencode/model"
+import type { LinkedGuestIssue, LinkedIssue } from "@/lib/linkedIssues"
 import { DEFERRED_ANSWER_LEAD_IN, DEFERRED_QUESTION_NOTE, noteQuestionFormSnapshot, resetRecoverableQuestions, useRecoverableQuestionsStore, type RecoveredQuestion } from "./recoverable-questions"
 import { buildFormAnswer, type FormValues } from "../components/chat/formCardState"
 import { serializeFormAnswerAsMarkdown } from "../components/chat/formSerializers"
+import { createOptimisticItem } from "./optimistic"
+import { applyDirectoryEvent } from "./event-reducer"
 
 type OptimisticAddCall = { sessionID: string; directory?: string | null; message: Message; parts: Part[] }
 type OptimisticRemoveCall = { sessionID: string; directory?: string | null; messageID: string }
@@ -670,6 +749,38 @@ function createChildStores(entries: Array<[string, TestStoreApi<DirectoryStore>]
     getChild: (dir: string) => new Map(entries).get(dir),
   } as unknown as import("./child-store").ChildStoreManager
 }
+
+describe("live session writes and an in-flight directory list", () => {
+  test("keeps an inserted fork and a mirrored link over a list read that started before them", async () => {
+    const directory = "/test/project"
+    const parent = sessionFixture("session-a")
+    const sessionStore = createStore({}, { session: [parent] })
+    const childStores = createChildStores([[directory, sessionStore]])
+    const { setActionRefs } = await import("./session-actions")
+    const { insertLiveSession, mirrorSessionIntoLiveStores } = await import("./live-session-writes")
+    const { mergeBootstrapSessions } = await import("./reconnect-recovery")
+    setActionRefs(childStores, () => directory)
+
+    // The list read captures its baseline, then the /btw flow writes the fork and the link.
+    const baselineRevision = sessionStore.getState().sessionRevision ?? 0
+    const fork = sessionFixture("session-b")
+    insertLiveSession(fork, directory)
+    const linked = { ...parent, metadata: { openchamber: { btwSessionID: fork.id } } }
+    mirrorSessionIntoLiveStores(linked, directory)
+
+    // The list the read fetched holds neither write.
+    const fetchedBeforeTheWrites = [parent]
+    const written = sessionStore.getState()
+    const { sessions } = mergeBootstrapSessions(fetchedBeforeTheWrites, fetchedBeforeTheWrites, written.session, {
+      baselineRevision,
+      eventRevision: written.sessionEventRevision,
+      deletedRevision: written.sessionDeletedRevision,
+    })
+
+    expect(sessions.map((session) => session.id)).toEqual(["session-a", "session-b"])
+    expect(sessions[0].metadata?.openchamber).toEqual({ btwSessionID: fork.id })
+  })
+})
 
 describe("moveSessionToDirectory", () => {
   beforeEach(() => {
@@ -829,6 +940,27 @@ describe("moveSessionToDirectory", () => {
     expect(globalUpsertedSessions).toHaveLength(0)
   })
 
+  test("moves an archived session's records without listing it in the destination", async () => {
+    const message: Message = { id: "message-a", sessionID: "session-a", role: "user", time: { created: 1 } }
+    const archived: Session = {
+      id: "session-a", projectID: "project", title: "Archived", directory: "/source", cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 1, updated: 1, archived: 2 },
+    }
+    const source = createStore({}, { session: [archived], sessionTotal: 1, message: { "session-a": [message] } })
+    const destination = createStore({})
+    const { moveSessionToDirectory, setActionRefs } = await import("./session-actions")
+    setActionRefs(createChildStores([["/source", source], ["/destination", destination]]), () => "/source")
+
+    await moveSessionToDirectory(archived, "/source", "/destination")
+
+    expect(source.getState().session).toEqual([])
+    expect(source.getState().sessionTotal).toBe(0)
+    expect(destination.getState().session).toEqual([])
+    expect(destination.getState().sessionTotal).toBe(0)
+    expect(destination.getState().message["session-a"]).toEqual([message])
+  })
+
   test("an event-applied move updates the global directory and the worktree attachment", async () => {
     // SAFETY: test fixture; only the worktree path and branch are read.
     const worktree = {
@@ -919,6 +1051,8 @@ describe("confirmed session removal", () => {
     sessionDeleteError = null
     runtimeKey = "default-runtime"
     beforeSessionDeleteResolve = null
+    sessionDeleteGates.clear()
+    afterGlobalRemove = null
     beforeArchiveRouteResolve = null
     globalUpsertedSessionBatches.length = 0
     globalActiveSessions = []
@@ -1031,7 +1165,7 @@ describe("confirmed session removal", () => {
     expect(deletedCleanupIdentities).toHaveLength(1)
   })
 
-  test("keeps committed deletions and fails the rest when the runtime changes mid-batch", async () => {
+  test("keeps committed deletions and fails the ones answered after a runtime change", async () => {
     const source = createStore({}, {
       session: [
         { id: "session-a", directory: "/test/project", time: { created: 1 } } as Session,
@@ -1041,23 +1175,28 @@ describe("confirmed session removal", () => {
     })
     const { switchRuntimeEndpoint } = await import("../lib/runtime-switch")
     switchRuntimeEndpoint({ apiBaseUrl: "http://delete-batch-a.test", runtimeKey: "delete-batch-a" })
-    beforeSessionDeleteResolve = (sessionId) => {
-      if (sessionId === "session-b") {
-        switchRuntimeEndpoint({ apiBaseUrl: "http://delete-batch-b.test", runtimeKey: "delete-batch-b" })
-      }
-    }
+    let releaseLater = () => {}
+    const later = new Promise<void>((resolve) => { releaseLater = resolve })
+    sessionDeleteGates.set("session-b", later)
+    sessionDeleteGates.set("session-c", later)
     const { deleteSessions, setActionRefs } = await import("./session-actions")
     setActionRefs(createChildStores([["/test/project", source]]), () => "/test/project")
 
-    const result = await deleteSessions(["session-a", "session-b", "session-c"])
+    const firstCommitted = new Promise<void>((resolve) => { afterGlobalRemove = resolve })
+    const pending = deleteSessions(["session-a", "session-b", "session-c"])
+    await firstCommitted
+    switchRuntimeEndpoint({ apiBaseUrl: "http://delete-batch-b.test", runtimeKey: "delete-batch-b" })
+    releaseLater()
+    const result = await pending
 
-    // session-a was committed before the switch; session-b's response is stale
-    // and session-c is never attempted, so both are reported as failures.
+    // The deletes go out together. session-a was committed before the switch;
+    // the answers for session-b and session-c arrive after it, are stale and
+    // touch nothing, so both are reported as failures.
     expect(result).toEqual({ deletedIds: ["session-a"], failedIds: ["session-b", "session-c"] })
     expect(source.getState().session.map((item) => item.id)).toEqual(["session-b", "session-c"])
     expect(globalRemovedSessionIds).toEqual(["session-a"])
     expect(replyCalls.filter((call) => call.method === "session.delete").map((call) => call.params.sessionID))
-      .toEqual(["session-a", "session-b"])
+      .toEqual(["session-a", "session-b", "session-c"])
   })
 
   const chatDirectory = "/home/user/.config/openchamber/chats/2026-09-05/session-abc"
@@ -1395,7 +1534,7 @@ describe("linking items through the server", () => {
     author: "someone",
     linkedAt: 1,
   }
-  const guestEntry: LinkedIssue = {
+  const guestLink: LinkedGuestIssue = {
     id: "guest:linear:ENG-1",
     providerId: "linear",
     identifier: "ENG-1",
@@ -1405,6 +1544,7 @@ describe("linking items through the server", () => {
     thread: "issue",
     linkedAt: 2,
   }
+  const guestEntry: LinkedIssue = guestLink
 
   beforeEach(() => {
     replyCalls.length = 0
@@ -1435,6 +1575,61 @@ describe("linking items through the server", () => {
     expect(globalUpsertedSessions[0]).toMatchObject({ id: "session-a", metadata })
     expect(source.getState().session[0]?.metadata).toEqual(metadata)
     expect(registeredSessionDirectories.some((entry) => entry.sessionID === "session-a" && entry.directory === "/test/project")).toBe(true)
+  })
+
+  test("an extension link is in the stores by the time the call resolves", async () => {
+    const metadata = { openchamber: { linked_issues: [guestEntry] } }
+    linksRouteResponse = { status: 200, body: { metadata } }
+    const source = createStore({}, { session: [liveSession("session-a")] })
+    const { setActionRefs } = await import("./session-actions")
+    const { updateExtensionSessionLinks } = await import("./extension-session-links")
+    setActionRefs(createChildStores([["/test/project", source]]), () => "/test/project")
+
+    const result = await updateExtensionSessionLinks("session-a", "/test/project", {
+      operation: "link",
+      entry: guestLink,
+      extension: { id: "linear", storageId: "linear-installation" },
+      directory: "/test/project",
+    })
+
+    expect(result.outcome).toBe("updated")
+    expect(globalUpsertedSessions.at(-1)).toMatchObject({ id: "session-a", metadata })
+    expect(source.getState().session[0]?.metadata).toEqual(metadata)
+    // A server older than extension links reads only `entries` and `linked`,
+    // and links the item as it did before.
+    expect(openchamberRouteRequests[0].body).toMatchObject({ entries: [guestLink], linked: true })
+  })
+
+  test("an extension link on a session no store holds writes without reading it", async () => {
+    linksRouteResponse = { status: 200, body: { metadata: { openchamber: { linked_issues: [] } } } }
+    const { updateExtensionSessionLinks } = await import("./extension-session-links")
+
+    const result = await updateExtensionSessionLinks("session-unloaded", "/test/project", {
+      operation: "unlink",
+      url: guestEntry.url,
+      extension: { id: "linear", storageId: "linear-installation", frameDirectory: "/test/project" },
+    })
+
+    expect(result.outcome).toBe("updated")
+    expect(replyCalls.filter((call) => call.method === "session.get")).toEqual([])
+    expect(globalUpsertedSessions).toEqual([])
+    // An older server must refuse an unlink, never read it as a link.
+    expect(openchamberRouteRequests[0].body).not.toHaveProperty("entries")
+  })
+
+  test("a targeted extension link gives an older server nothing it could write", async () => {
+    // An older server has no project check, so it must refuse the call.
+    linksRouteResponse = { status: 200, body: { metadata: { openchamber: { linked_issues: [guestEntry] } } } }
+    const { updateExtensionSessionLinks } = await import("./extension-session-links")
+
+    await updateExtensionSessionLinks("session-unloaded", "/test/project", {
+      operation: "link",
+      entry: guestLink,
+      extension: { id: "linear", storageId: "linear-installation", frameDirectory: "/test/project" },
+    })
+
+    expect(openchamberRouteRequests[0].body).not.toHaveProperty("entries")
+    expect(openchamberRouteRequests[0].body).not.toHaveProperty("linked")
   })
 
   test("adds every item of a batch in one request", async () => {
@@ -1966,6 +2161,7 @@ describe("optimisticSend target directory", () => {
     expect(inFlightDuringSend).toBe(true)
     expect(hasPromptInFlight("session-cold")).toBe(false)
 
+    targetStore.setState({ session_status: { "session-cold": { type: "idle" } } })
     await expect(optimisticSend({
       sessionId: "session-cold",
       directory: "/target/project",
@@ -1974,6 +2170,97 @@ describe("optimisticSend target directory", () => {
     })).rejects.toThrow("rejected")
     expect(hasPromptInFlight("session-cold")).toBe(false)
     expect(targetStore.getState().session_status["session-cold"]?.type).toBe("idle")
+  })
+
+  test("a failed retry keeps the context record the transcript already holds", async () => {
+    const confirmed: SyntheticMessage = { id: "msg_000000000001Confirmed", role: "synthetic", sessionID: "session-retry", time: { created: 1 }, text: "conflict details" }
+    const targetStore = createStore({}, { message: { "session-retry": [confirmed] } })
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      (input) => {
+        createOptimisticItem(input.message, [])
+        targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: [...(state.message[input.sessionID] ?? []), input.message] } }))
+      },
+      (input) => targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: (state.message[input.sessionID] ?? []).filter((message) => message.id !== input.messageID) } })),
+    )
+
+    await expect(optimisticSend({
+      sessionId: "session-retry",
+      directory: "/target/project",
+      content: "Resolve the conflicts",
+      context: [{ id: confirmed.id, text: "conflict details" }, { text: "conflict payload" }],
+      send: async () => { throw new Error("rejected") },
+    })).rejects.toThrow("rejected")
+
+    expect(targetStore.getState().message["session-retry"]?.map((message) => message.id)).toEqual([confirmed.id])
+  })
+
+  test("a failed retry keeps a context record OpenCode confirmed while the prompt was on its way", async () => {
+    const arrives = "msg_000000000001Arrives"
+    const targetStore = createStore({}, { message: { "session-retry": [] } })
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const confirmed: string[] = []
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      (input) => {
+        createOptimisticItem(input.message, [])
+        targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: [...(state.message[input.sessionID] ?? []), input.message] } }))
+      },
+      (input) => targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: (state.message[input.sessionID] ?? []).filter((message) => message.id !== input.messageID) } })),
+      (input) => confirmed.push(input.messageID),
+    )
+
+    await expect(optimisticSend({
+      sessionId: "session-retry",
+      directory: "/target/project",
+      content: "Resolve the conflicts",
+      context: [{ id: arrives, text: "conflict details" }, { text: "conflict payload" }],
+      send: async () => {
+        // OpenCode's record replaces the shadow, as the event reducer does when the echo arrives.
+        targetStore.setState((state) => ({ message: { ...state.message, "session-retry": (state.message["session-retry"] ?? []).map((message) => message.id === arrives ? { ...message, time: { created: 5 } } : message) } }))
+        throw new Error("rejected")
+      },
+    })).rejects.toThrow("rejected")
+
+    expect(targetStore.getState().message["session-retry"]?.map((message) => message.id)).toEqual([arrives])
+    expect(confirmed).toEqual([arrives])
+  })
+
+  test("a failed retry keeps a context record whose equivalent echo OpenCode confirmed in place", async () => {
+    const arrives = "msg_000000000001Arrives"
+    const targetStore = createStore({}, { message: { "session-retry": [] } })
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const confirmed: string[] = []
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      (input) => {
+        createOptimisticItem(input.message, [])
+        targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: [...(state.message[input.sessionID] ?? []), input.message] } }))
+      },
+      (input) => targetStore.setState((state) => ({ message: { ...state.message, [input.sessionID]: (state.message[input.sessionID] ?? []).filter((message) => message.id !== input.messageID) } })),
+      (input) => confirmed.push(input.messageID),
+    )
+
+    await expect(optimisticSend({
+      sessionId: "session-retry",
+      directory: "/target/project",
+      content: "Resolve the conflicts",
+      context: [{ id: arrives, text: "conflict details" }, { text: "conflict payload" }],
+      send: async () => {
+        // OpenCode echoes the record unchanged, so the reducer acknowledges the shadow in place.
+        const shadow = targetStore.getState().message["session-retry"]?.find((message) => message.id === arrives)
+        if (!shadow) throw new Error("the shadow was not added")
+        applyDirectoryEvent(targetStore.getState(), { type: "message.updated", properties: { info: { ...shadow } } })
+        throw new Error("rejected")
+      },
+    })).rejects.toThrow("rejected")
+
+    expect(targetStore.getState().message["session-retry"]?.map((message) => message.id)).toEqual([arrives])
+    expect(confirmed).toEqual([arrives])
   })
 
   test("commits the new branch locally and discards its optimistic shadow when sending after a revert", async () => {
@@ -2511,6 +2798,578 @@ describe("optimisticSend target directory", () => {
     expect(replyCalls.filter((call) => call.method === "session.messages").every((call) => call.params.limit === 30)).toBe(true)
     expect(targetStore.getState().session_status["session-missing"]?.type).toBe("idle")
   })
+
+  test("marks steered optimistic sends pending and preserves active session status on rollback", async () => {
+    const targetStore = createStore({}, {
+      session_status: {
+        "session-busy": { type: "busy" },
+        "session-retry": { type: "retry", attempt: 2, message: "rate limited", next: 5000 },
+      },
+    })
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const added: OptimisticAddCall[] = []
+    const removed: OptimisticRemoveCall[] = []
+
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      (input) => {
+        added.push(input)
+      },
+      (input) => {
+        removed.push(input)
+      },
+    )
+
+    // Steered send marks optimistic user message as pending and keeps busy status when rejected.
+    await expect(optimisticSend({
+      sessionId: "session-busy",
+      directory: "/target/project",
+      content: "steer while busy",
+      steer: true,
+      send: async () => {
+        throw new Error("rejected")
+      },
+    })).rejects.toThrow("rejected")
+
+    expect(added[0]?.message).toMatchObject({ role: "user", pending: true, steer: true })
+    expect(removed[0]?.sessionID).toBe("session-busy")
+    expect(targetStore.getState().session_status["session-busy"]).toEqual({ type: "busy" })
+
+    // Retry session status is also preserved on rollback.
+    await expect(optimisticSend({
+      sessionId: "session-retry",
+      directory: "/target/project",
+      content: "steer while retrying",
+      steer: true,
+      send: async () => {
+        throw new Error("rejected")
+      },
+    })).rejects.toThrow("rejected")
+
+    expect(targetStore.getState().session_status["session-retry"]).toEqual({
+      type: "retry",
+      attempt: 2,
+      message: "rate limited",
+      next: 5000,
+    })
+
+    // Ordinary (non-steered) send does not set pending on the optimistic user message.
+    await optimisticSend({
+      sessionId: "session-idle",
+      directory: "/target/project",
+      content: "normal prompt",
+      send: async () => {},
+    })
+
+    const idleMessage = added[2]?.message
+    expect(idleMessage?.role).toBe("user")
+    expect(idleMessage && "pending" in idleMessage).toBe(false)
+  })
+
+  test("preserves busy while a concurrent send is in flight and preserves retry on rollback", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(() => {}, () => {})
+
+    // 1. Send A starts from idle, Send B steers while A is in flight.
+    // When A rejects first, B is still in flight so status stays busy; when B also rejects, idle restores.
+    let rejectA!: (error: Error) => void
+    let rejectB!: (error: Error) => void
+    let markAStarted!: () => void
+    let markBStarted!: () => void
+    const aStarted = new Promise<void>((resolve) => { markAStarted = resolve })
+    const bStarted = new Promise<void>((resolve) => { markBStarted = resolve })
+    const sendA = optimisticSend({
+      sessionId: "session-both-fail",
+      directory: "/target/project",
+      content: "first",
+      send: () => {
+        markAStarted()
+        return new Promise<void>((_, reject) => { rejectA = reject })
+      },
+    })
+    await aStarted
+    const sendB = optimisticSend({
+      sessionId: "session-both-fail",
+      directory: "/target/project",
+      content: "steered",
+      steer: true,
+      send: () => {
+        markBStarted()
+        return new Promise<void>((_, reject) => { rejectB = reject })
+      },
+    })
+    await bStarted
+
+    rejectA(new Error("first failed"))
+    await expect(sendA).rejects.toThrow("first failed")
+    expect(targetStore.getState().session_status["session-both-fail"]).toEqual({ type: "busy" })
+
+    rejectB(new Error("second failed"))
+    await expect(sendB).rejects.toThrow("second failed")
+    expect(targetStore.getState().session_status["session-both-fail"]).toEqual({ type: "idle" })
+
+    // 2. Send A starts from idle and succeeds while Send B is in flight; when B rejects, status stays busy.
+    let resolveA!: () => void
+    let rejectB2!: (error: Error) => void
+    let markA2Started!: () => void
+    let markB2Started!: () => void
+    const a2Started = new Promise<void>((resolve) => { markA2Started = resolve })
+    const b2Started = new Promise<void>((resolve) => { markB2Started = resolve })
+    const acceptedA = optimisticSend({
+      sessionId: "session-one-succeeds",
+      directory: "/target/project",
+      content: "first",
+      send: () => {
+        markA2Started()
+        return new Promise<void>((resolve) => { resolveA = resolve })
+      },
+    })
+    await a2Started
+    const rejectedB = optimisticSend({
+      sessionId: "session-one-succeeds",
+      directory: "/target/project",
+      content: "steered",
+      steer: true,
+      send: () => {
+        markB2Started()
+        return new Promise<void>((_, reject) => { rejectB2 = reject })
+      },
+    })
+    await b2Started
+
+    resolveA()
+    await acceptedA
+    rejectB2(new Error("steer rejected"))
+    await expect(rejectedB).rejects.toThrow("steer rejected")
+    expect(targetStore.getState().session_status["session-one-succeeds"]).toEqual({ type: "busy" })
+
+    // 3. Send starts from idle, live status moves to retry before rejection -> rollback preserves retry.
+    await expect(optimisticSend({
+      sessionId: "session-moved-retry",
+      directory: "/target/project",
+      content: "first",
+      send: async () => {
+        targetStore.setState({
+          session_status: {
+            ...targetStore.getState().session_status,
+            "session-moved-retry": { type: "retry", attempt: 1, message: "throttled", next: 3000 },
+          },
+        })
+        throw new Error("rejected after retry")
+      },
+    })).rejects.toThrow("rejected after retry")
+
+    expect(targetStore.getState().session_status["session-moved-retry"]).toEqual({
+      type: "retry",
+      attempt: 1,
+      message: "throttled",
+      next: 3000,
+    })
+  })
+})
+
+describe("optimisticSend backgrounded ambiguous confirmation", () => {
+  const originalWindowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window")
+  const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document")
+  let fakeWindow: EventTarget
+  let fakeDocument: EventTarget & { visibilityState: "visible" | "hidden" }
+
+  const setVisibility = (state: "visible" | "hidden") => {
+    fakeDocument.visibilityState = state
+    fakeDocument.dispatchEvent(new Event("visibilitychange"))
+  }
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+  }
+
+  beforeEach(() => {
+    replyCalls.length = 0
+    commitRevertError = null
+    cursorMessagePages = null
+    afterMessagePageRead = null
+    messageReadGate = null
+    sessionMessageRead = null
+    sessionMessageRecords.clear()
+    setConfigConnected(true)
+    switchRuntimeEndpoint({ apiBaseUrl: "http://session-actions.test", runtimeKey: "default-runtime" })
+    fakeWindow = new EventTarget()
+    fakeDocument = Object.assign(new EventTarget(), { visibilityState: "visible" as const })
+    Object.defineProperty(globalThis, "window", { configurable: true, writable: true, value: fakeWindow })
+    Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: fakeDocument })
+  })
+
+  afterEach(() => {
+    cursorMessagePages = null
+    afterMessagePageRead = null
+    messageReadGate = null
+    sessionMessageRead = null
+    sessionMessageRecords.clear()
+    setConfigConnected(true)
+    switchRuntimeEndpoint({ apiBaseUrl: "http://session-actions.test", runtimeKey: "default-runtime" })
+    if (originalWindowDescriptor) Object.defineProperty(globalThis, "window", originalWindowDescriptor)
+    else Reflect.deleteProperty(globalThis, "window")
+    if (originalDocumentDescriptor) Object.defineProperty(globalThis, "document", originalDocumentDescriptor)
+    else Reflect.deleteProperty(globalThis, "document")
+  })
+
+  test("waits for foreground visibilitychange and stream reconnect before confirming an admitted message", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const removed: OptimisticRemoveCall[] = []
+    const confirmed: OptimisticRemoveCall[] = []
+    let sentMessageID = ""
+
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      () => {},
+      (input) => { removed.push(input) },
+      (input) => { confirmed.push(input) },
+    )
+
+    let settled = false
+    const sending = optimisticSend({
+      sessionId: "session-bg-admitted",
+      directory: "/target/project",
+      content: "hello from ios",
+      send: async (messageID) => {
+        sentMessageID = messageID
+        setVisibility("hidden")
+        throw markAmbiguousTransportFailure(new DOMException("The operation was aborted", "AbortError"))
+      },
+    }).finally(() => { settled = true })
+
+    await flushMicrotasks()
+    expect(settled).toBe(false)
+    expect(removed).toHaveLength(0)
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(0)
+
+    sessionMessageRecords.set("session-bg-admitted", [{
+      info: { id: sentMessageID, role: "user", sessionID: "session-bg-admitted", time: { created: 1 } },
+      parts: [{ id: "part-admitted", sessionID: "session-bg-admitted", messageID: sentMessageID, type: "text", text: "hello from ios" }],
+    }])
+
+    setConfigConnected(false)
+    setVisibility("visible")
+    await flushMicrotasks()
+    expect(settled).toBe(false)
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(0)
+
+    setConfigConnected(true)
+    await sending
+
+    expect(removed).toHaveLength(0)
+    expect(confirmed[0]?.messageID).toBe(sentMessageID)
+    expect(targetStore.getState().message["session-bg-admitted"]?.[0]?.id).toBe(sentMessageID)
+    expect(targetStore.getState().part[sentMessageID]?.[0]?.id).toBe("part-admitted")
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(1)
+  })
+
+  test("resumes backgrounded confirmation on openchamber:system-resume even if visibilityState lags as hidden", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const removed: OptimisticRemoveCall[] = []
+    const confirmed: OptimisticRemoveCall[] = []
+    let sentMessageID = ""
+
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      () => {},
+      (input) => { removed.push(input) },
+      (input) => { confirmed.push(input) },
+    )
+
+    const sending = optimisticSend({
+      sessionId: "session-bg-system-resume",
+      directory: "/target/project",
+      content: "hello native resume",
+      send: async (messageID) => {
+        sentMessageID = messageID
+        setVisibility("hidden")
+        setConfigConnected(false)
+        throw markAmbiguousTransportFailure(new TypeError("Load failed"))
+      },
+    })
+
+    await flushMicrotasks()
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(0)
+
+    sessionMessageRecords.set("session-bg-system-resume", [{
+      info: { id: sentMessageID, role: "user", sessionID: "session-bg-system-resume", time: { created: 1 } },
+      parts: [{ id: "part-resume", sessionID: "session-bg-system-resume", messageID: sentMessageID, type: "text", text: "hello native resume" }],
+    }])
+
+    fakeWindow.dispatchEvent(new Event("openchamber:system-resume"))
+    setConfigConnected(true)
+    await sending
+
+    expect(removed).toHaveLength(0)
+    expect(confirmed[0]?.messageID).toBe(sentMessageID)
+    expect(targetStore.getState().message["session-bg-system-resume"]?.[0]?.id).toBe(sentMessageID)
+  })
+
+  test("settles a finished turn when the app left and returned before the request failed", async () => {
+    const store = createStore({})
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(createChildStores([["/target/project", store]]), () => "/target/project")
+    setOptimisticRefs(() => {}, () => {}, () => {})
+    activeStatusSnapshot = {}
+
+    await optimisticSend({
+      sessionId: "session-bg-returned",
+      directory: "/target/project",
+      content: "answered while away",
+      send: async (messageID) => {
+        setVisibility("hidden")
+        setVisibility("visible")
+        sessionMessageRecords.set("session-bg-returned", [{
+          info: { id: messageID, role: "user", sessionID: "session-bg-returned", time: { created: 1 } },
+          parts: [],
+        }])
+        throw markAmbiguousTransportFailure(new TypeError("Load failed"))
+      },
+    })
+    await flushMicrotasks()
+
+    expect(store.getState().session_status["session-bg-returned"]?.type).toBe("idle")
+  })
+
+  test("rolls back and rethrows after foreground return when the backgrounded prompt never reached the server", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const removed: OptimisticRemoveCall[] = []
+    const confirmed: OptimisticRemoveCall[] = []
+    let sentMessageID = ""
+
+    const { markAmbiguousTransportFailure, isAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      () => {},
+      (input) => { removed.push(input) },
+      (input) => { confirmed.push(input) },
+    )
+
+    let settled = false
+    const sending = optimisticSend({
+      sessionId: "session-bg-missing",
+      directory: "/target/project",
+      content: "never delivered",
+      send: async (messageID) => {
+        sentMessageID = messageID
+        setVisibility("hidden")
+        throw markAmbiguousTransportFailure(new DOMException("The operation was aborted", "AbortError"))
+      },
+    }).then(() => null, (error: Error) => {
+      settled = true
+      return error
+    })
+
+    await flushMicrotasks()
+    expect(settled).toBe(false)
+    expect(removed).toHaveLength(0)
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(0)
+
+    setVisibility("visible")
+    const caught = await sending
+
+    expect(caught).toBeInstanceOf(Error)
+    expect(isAmbiguousTransportFailure(caught)).toBe(true)
+    expect(removed[0]?.messageID).toBe(sentMessageID)
+    expect(confirmed).toHaveLength(0)
+    expect(targetStore.getState().session_status["session-bg-missing"]?.type).toBe("idle")
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(3)
+  })
+
+  test("cancels backgrounded confirmation immediately when the runtime changes", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const removed: OptimisticRemoveCall[] = []
+
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      () => {},
+      (input) => { removed.push(input) },
+    )
+
+    switchRuntimeEndpoint({ apiBaseUrl: "http://runtime-a.test", runtimeKey: "runtime-a" })
+    const sending = optimisticSend({
+      runtimeKey: "runtime-a",
+      sessionId: "session-bg-runtime-switch",
+      directory: "/target/project",
+      content: "switch while away",
+      send: async () => {
+        setVisibility("hidden")
+        setConfigConnected(false)
+        throw markAmbiguousTransportFailure(new DOMException("aborted", "AbortError"))
+      },
+    }).then(() => null, (error: Error) => error)
+
+    await flushMicrotasks()
+    switchRuntimeEndpoint({ apiBaseUrl: "http://runtime-b.test", runtimeKey: "runtime-b" })
+    const caught = await sending
+
+    expect(caught).toBeInstanceOf(Error)
+    expect(removed[0]?.sessionID).toBe("session-bg-runtime-switch")
+    expect(replyCalls.filter((call) => call.method === "session.messages")).toHaveLength(0)
+  })
+
+  test("drops stale optimistic shadow, refreshes tail, and reconciles idle status when an admitted prompt is older than the 30-record tail", async () => {
+    const targetStore = createStore({})
+    const childStores = createChildStores([["/target/project", targetStore]])
+    const removed: OptimisticRemoveCall[] = []
+    const confirmed: OptimisticRemoveCall[] = []
+    let sentMessageID = ""
+    refreshStarted = false
+    activeStatusSnapshot = {}
+
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(childStores, () => "/target/project")
+    setOptimisticRefs(
+      (input) => {
+        createOptimisticItem(input.message, input.parts)
+        const current = targetStore.getState().message[input.sessionID] ?? []
+        targetStore.setState({ message: { ...targetStore.getState().message, [input.sessionID]: [...current, input.message] } })
+      },
+      (input) => {
+        removed.push(input)
+        const current = targetStore.getState().message[input.sessionID] ?? []
+        targetStore.setState({
+          message: {
+            ...targetStore.getState().message,
+            [input.sessionID]: current.filter((row) => row.id !== input.messageID),
+          },
+        })
+      },
+      (input) => { confirmed.push(input) },
+    )
+
+    const sending = optimisticSend({
+      sessionId: "session-bg-older-tail",
+      directory: "/target/project",
+      content: "older than tail",
+      send: async (messageID) => {
+        sentMessageID = messageID
+        setVisibility("hidden")
+        setConfigConnected(false)
+        throw markAmbiguousTransportFailure(new DOMException("aborted", "AbortError"))
+      },
+    })
+
+    await flushMicrotasks()
+    const newerRecords = Array.from({ length: 30 }, (_, index) => ({
+      info: {
+        id: `msg_newer_${index}`,
+        role: "assistant" as const,
+        sessionID: "session-bg-older-tail",
+        time: { created: 100 + index },
+        agent: "build",
+        providerID: "test",
+        modelID: "test",
+      },
+      parts: [],
+    }))
+    // Simulate a reconnect tail replace that placed newer records ahead of the trailing optimistic shadow.
+    targetStore.setState({
+      message: {
+        ...targetStore.getState().message,
+        "session-bg-older-tail": [
+          ...newerRecords.map((record) => record.info),
+          ...(targetStore.getState().message["session-bg-older-tail"] ?? []),
+        ],
+      },
+    })
+    sessionMessageRecords.set("session-bg-older-tail", newerRecords)
+    sessionMessageRead = (_sessionID, messageID) => ({
+      info: { id: messageID, role: "user", sessionID: "session-bg-older-tail", time: { created: 1 } },
+      parts: [{ id: "part-older", sessionID: "session-bg-older-tail", messageID, type: "text", text: "older than tail" }],
+    })
+
+    setVisibility("visible")
+    setConfigConnected(true)
+    await sending
+    await flushMicrotasks()
+
+    expect(confirmed).toHaveLength(0)
+    expect(removed[0]?.messageID).toBe(sentMessageID)
+    expect(refreshStarted).toBe(true)
+    expect(targetStore.getState().message["session-bg-older-tail"]?.some((row) => row.id === sentMessageID)).toBe(false)
+    expect(targetStore.getState().session_status["session-bg-older-tail"]?.type).toBe("idle")
+  })
+
+  test("keeps prompt and context rows the stream already echoed when the sent prompt is older than the tail and the refresh fails", async () => {
+    const sessionID = "session-bg-echoed"
+    const directory = "/target/echoed"
+    const store = createStore({})
+    const removed: string[] = []
+    const confirmed: string[] = []
+    const { markAmbiguousTransportFailure } = await import("@/lib/relay/transport-error")
+    const { optimisticSend, setActionRefs, setOptimisticRefs } = await import("./session-actions")
+    setActionRefs(createChildStores([[directory, store]]), () => directory)
+    setOptimisticRefs(
+      ({ message, parts }) => {
+        createOptimisticItem(message, parts)
+        const state = store.getState()
+        store.setState({
+          message: { ...state.message, [sessionID]: [...(state.message[sessionID] ?? []), message] },
+          part: { ...state.part, [message.id]: parts },
+        })
+      },
+      ({ messageID }) => {
+        removed.push(messageID)
+        const state = store.getState()
+        store.setState({ message: { ...state.message, [sessionID]: (state.message[sessionID] ?? []).filter((row) => row.id !== messageID) } })
+      },
+      ({ messageID }) => { confirmed.push(messageID) },
+    )
+    sessionMessageRecords.set(sessionID, Array.from({ length: 30 }, (_, index) => ({
+      info: { id: `msg_later_${index}`, role: "user" as const, sessionID, time: { created: 100 + index } },
+      parts: [],
+    })))
+    sessionMessageRead = (_sessionID, messageID) => ({
+      info: { id: messageID, role: "user", sessionID, time: { created: 1 } },
+      parts: [],
+    })
+    // The loader reports a failed refresh through its snapshot, so the transcript gets nothing back.
+    refreshStarted = false
+    let sentID = ""
+
+    await optimisticSend({
+      sessionId: sessionID,
+      directory,
+      content: "echoed prompt",
+      context: [{ id: "msg_context_echoed", text: "echoed" }, { id: "msg_context_local", text: "local" }],
+      send: async (messageID) => {
+        sentID = messageID
+        const state = store.getState()
+        const echoed = new Set([messageID, "msg_context_echoed"])
+        store.setState({ message: {
+          ...state.message,
+          [sessionID]: (state.message[sessionID] ?? []).map((row) => echoed.has(row.id) ? { ...row } : row),
+        } })
+        throw markAmbiguousTransportFailure(new TypeError("Load failed"))
+      },
+    })
+
+    expect(refreshStarted).toBe(true)
+    expect(removed).toEqual(["msg_context_local"])
+    expect(confirmed).toEqual(["msg_context_echoed", sentID])
+    expect(store.getState().message[sessionID]?.map((row) => row.id)).toEqual(["msg_context_echoed", sentID])
+    expect(store.getState().part[sentID]?.[0]).toMatchObject({ type: "text", text: "echoed prompt" })
+  })
 })
 
 describe("respondToPermission passes directory", () => {
@@ -2597,6 +3456,26 @@ describe("respondToPermission passes directory", () => {
 
     expect(replyCalls.filter((call) => call.method === "permission.reply").map((call) => call.params.directory)).toContain("/event/project")
     expect(replyCalls[0].params.directory).toBe("/event/project")
+  })
+
+  test("passes a rejection reason and leaves it out when blank", async () => {
+    const permission: PermissionRequest = {
+      id: "perm-reason",
+      sessionID: "session-a",
+      action: "bash",
+      resources: [],
+      metadata: {},
+    }
+    const store = createStore({ "session-a": [permission] })
+
+    const { setActionRefs, respondToPermission } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+
+    await respondToPermission("session-a", "perm-reason", "reject", undefined, "  use ./docs instead  ")
+    await respondToPermission("session-a", "perm-reason", "reject", undefined, "   ")
+
+    const replies = replyCalls.filter((call) => call.method === "permission.reply")
+    expect(replies.map((call) => call.params.message)).toEqual(["use ./docs instead", undefined])
   })
 
   test("a worktree permission whose record no store holds is answered on the record's own directory (#6555)", async () => {
@@ -2877,6 +3756,36 @@ describe("forkAfterMessage", () => {
         .toEqual(["msg-user-2", "msg-user-2"])
       expect(selectedSessions).toEqual([{ sessionId: forkedSession.id, directoryHint: sourceSession.directory }])
     })
+
+    for (const outcome of ["a 404", "a fork"] as const) {
+      test(`${entrypoint} neither retries nor opens after switching away and back while the fork returns ${outcome}`, async () => {
+        // SAFETY: the fork lookup reads only id, role, completion time and finish from these records.
+        const messages = [
+          message("msg-user-1", "user"),
+          { ...message("msg-answer-1", "assistant"), time: { created: 1, completed: 2 }, finish: "stop" },
+          message("msg-user-2", "user"),
+        ] as Message[]
+        const source = createStore({}, {
+          session: [sourceSession], message: { [sourceSession.id]: messages },
+          session_status: { [sourceSession.id]: { type: "busy" } },
+        })
+        const actions = await import("./session-actions")
+        actions.setActionRefs(createChildStores([[sourceSession.directory, source]]), () => sourceSession.directory)
+        if (outcome === "a 404") sessionForkError = notFound("Message")
+        beforeSessionForkResolve = () => {
+          switchRuntimeEndpoint({ apiBaseUrl: "http://other-runtime.test", runtimeKey: "other-runtime" })
+          switchRuntimeEndpoint({ apiBaseUrl: "http://fork-runtime.test", runtimeKey: "fork-runtime" })
+        }
+
+        await (entrypoint === "forkAfterMessage"
+          ? actions.forkAfterMessage(sourceSession.id, "msg-answer-1")
+          : actions.forkFromLastCompletedTurn(sourceSession.id)).catch(() => null)
+
+        expect(replyCalls.filter((call) => call.method === "session.fork")).toHaveLength(1)
+        expect(selectedSessions).toEqual([])
+        expect(source.getState().session).toEqual([sourceSession])
+      })
+    }
 
     test(`${entrypoint} leaves the source open after two 404s`, async () => {
       const messages = [
@@ -3220,9 +4129,36 @@ describe("forkFromLastCompletedTurn", () => {
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created: 1, updated: 1 },
   }
-  // SAFETY: the turn lookup reads only id, role, time.completed, and finish.
-  const message = (id: string, role: "user" | "assistant", completed?: number, finish?: "stop" | "tool-calls") =>
-    ({ id, role, sessionID: sourceSession.id, finish, time: completed === undefined ? { created: 1 } : { created: 1, completed } }) as Message
+  const user = (id: string): UserMessage => ({ id, role: "user", sessionID: sourceSession.id, time: { created: 1 } })
+  const assistant = (id: string, completed?: number, finish?: AssistantMessage["finish"]): AssistantMessage => ({
+    id, role: "assistant", sessionID: sourceSession.id, agent: "build", providerID: "fixture", modelID: "repro",
+    time: { created: 1, completed }, finish,
+  })
+  const runningPrompt = user("u2")
+  const toolStep = assistant("a2-step", 3, "tool-calls")
+  const liveStep = assistant("a2-live")
+  const activeTurn = [runningPrompt, toolStep, liveStep]
+  const page = (messages: (Message | MessagePage["items"][number])[], next?: string): MessagePage => ({
+    items: messages.map((item) => "info" in item ? item : { info: item, parts: [] }), cursor: { next },
+  })
+  const ended: Message = { id: "idle-a1", role: "idle", sessionID: sourceSession.id, time: { created: 2 }, outcome: "succeeded" }
+  const lengthLimited = { ...assistant("a1", 3, "length"), time: { created: 1, streamed: 2, completed: 3 } }
+  const outputLimitNote: Message = {
+    id: "continue-after-limit", sessionID: sourceSession.id, role: "synthetic", time: { created: 3 },
+    text: "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.",
+  }
+  const limitTool = { ...buildToolPart("glob", sourceSession.id, "completed", "a2-limit"), tool: "glob" }
+
+  async function setupFork(messages: Message[], status: "busy" | "idle" = "busy") {
+    const source = createStore({}, {
+      session: [sourceSession],
+      message: { [sourceSession.id]: messages },
+      session_status: { [sourceSession.id]: { type: status } },
+    })
+    const { forkFromLastCompletedTurn, setActionRefs } = await import("./session-actions")
+    setActionRefs(createChildStores([[sourceSession.directory, source]]), () => sourceSession.directory)
+    return { source, fork: () => forkFromLastCompletedTurn(sourceSession.id) }
+  }
 
   beforeEach(() => {
     replyCalls.length = 0
@@ -3233,23 +4169,16 @@ describe("forkFromLastCompletedTurn", () => {
     beforeSessionForkResolve = null
   })
 
-  test("skips a running turn, including its already completed steps", async () => {
-    const transcript = [
-      message("u1", "user"),
-      message("a1", "assistant", 2),
-      message("u2", "user"),
-      message("a2-step", "assistant", 3),
-      message("a2-live", "assistant"),
-    ]
-    const source = createStore({}, {
-      session: [sourceSession],
-      message: { [sourceSession.id]: transcript },
-      session_status: { [sourceSession.id]: { type: "busy" } },
-    })
-    const { forkFromLastCompletedTurn, setActionRefs } = await import("./session-actions")
-    setActionRefs(createChildStores([[sourceSession.directory, source]]), () => sourceSession.directory)
+  afterEach(() => {
+    cursorMessagePages = null
+    sessionMessageRead = null
+    afterMessagePageRead = null
+  })
 
-    await forkFromLastCompletedTurn(sourceSession.id)
+  test("skips a running turn, including its already completed steps", async () => {
+    const { fork } = await setupFork([user("u1"), assistant("a1", 2), runningPrompt, assistant("a2-step", 3), liveStep])
+
+    await fork()
 
     expect(replyCalls).toEqual([{
       method: "session.fork",
@@ -3257,54 +4186,204 @@ describe("forkFromLastCompletedTurn", () => {
     }])
   })
 
-  test("copies the whole transcript when the session is idle", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2)]
-    expect(findLastCompletedTurnMessageId(transcript, false)).toBe("a1")
+  for (const [window, local] of [["trimmed", activeTurn], ["evicted", activeTurn.slice(1)]] as const) {
+    test(`forks before the running turn when the old answer is outside the ${window} window`, async () => {
+      const context: Message = { id: "context-for-u2", sessionID: sourceSession.id, role: "synthetic", text: "Context for the running prompt", time: { created: 1 } }
+      cursorMessagePages = [
+        page([liveStep, toolStep], "1"),
+        page([runningPrompt], "2"),
+        page([context, assistant("a1", 2, "stop"), user("u1")]),
+      ]
+      const { fork, source } = await setupFork(local)
+      const loadedIDs = source.getState().message[sourceSession.id].map(({ id }) => id)
+
+      expect(await fork()).toEqual(sessionForkResult)
+
+      expect(replyCalls.filter((call) => call.method === "session.fork")).toEqual([{
+        method: "session.fork",
+        params: { sessionID: sourceSession.id, messageID: "context-for-u2", directory: sourceSession.directory },
+      }])
+      expect(selectedSessions).toEqual([{ sessionId: "session-fork", directoryHint: sourceSession.directory }])
+      expect(source.getState().message[sourceSession.id].map(({ id }) => id)).toEqual(loadedIDs)
+    })
+  }
+
+  for (const continuation of ["output-limit note", "reworded note", "local tool result", "compaction without a note"] as const) {
+    test(`leaves the length-limited step in the running turn after a ${continuation}`, async () => {
+      const lateSteer = user("u3")
+      const compaction: Message = { id: "auto-compact", role: "compaction", sessionID: sourceSession.id, time: { created: 3 }, reason: "auto", status: "completed", summary: "Running context" }
+      const note = continuation === "output-limit note" ? [outputLimitNote]
+        : continuation === "reworded note" ? [{ ...outputLimitNote, text: "The reply was cut at the output limit; continue in smaller steps." }]
+        : []
+      cursorMessagePages = [
+        page([liveStep, lateSteer, compaction], "1"),
+        page([
+          ...note,
+          { info: { ...lengthLimited, id: "a2-limit" }, parts: continuation === "local tool result" ? [limitTool] : [] },
+          runningPrompt, ended, assistant("a1", 2, "stop"), user("u1"),
+        ]),
+      ]
+      const { fork } = await setupFork([lateSteer, liveStep])
+
+      await fork()
+
+      expect(replyCalls.find(({ method }) => method === "session.fork")?.params.messageID).toBe("u2")
+    })
+  }
+
+  test("keeps a length-limited answer if the server confirms its turn ended", async () => {
+    const earlier = [user("u0"), assistant("a0", 1, "stop"), user("u1")]
+    cursorMessagePages = [page([liveStep, toolStep, runningPrompt], "1"), page([ended, outputLimitNote, lengthLimited, ...[...earlier].reverse()])]
+    const { fork } = await setupFork([...earlier, lengthLimited, ...activeTurn])
+
+    await fork()
+
+    expect(replyCalls[0]?.method).toBe("session.messages")
+    expect(replyCalls.find(({ method }) => method === "session.fork")?.params.messageID).toBe("u2")
   })
 
-  test("refuses when no turn has finished", async () => {
-    const source = createStore({}, {
-      session: [sourceSession],
-      message: { [sourceSession.id]: [message("u1", "user"), message("a1", "assistant")] },
-      session_status: { [sourceSession.id]: { type: "busy" } },
-    })
-    const { forkFromLastCompletedTurn, NothingToForkError, setActionRefs } = await import("./session-actions")
-    setActionRefs(createChildStores([[sourceSession.directory, source]]), () => sourceSession.directory)
+  for (const { version, reply } of [
+    { version: "migrated OpenCode 1.x", reply: assistant("a1", 2, "length") },
+    { version: "OpenCode 2.0.2", reply: lengthLimited },
+    { version: "OpenCode 2.0.2 with a provider tool", reply: { info: lengthLimited, parts: [{ ...limitTool, messageID: "a1", executed: true }] } },
+  ]) {
+    test(`keeps the length-limited answer from ${version} without idle records`, async () => {
+      cursorMessagePages = [page([liveStep, toolStep, runningPrompt], "1"), page([reply, user("u1")])]
+      const { fork } = await setupFork(activeTurn)
 
-    await expect(forkFromLastCompletedTurn(sourceSession.id)).rejects.toThrow(NothingToForkError)
-    expect(replyCalls).toEqual([])
+      await fork()
+
+      expect(replyCalls.find(({ method }) => method === "session.fork")?.params.messageID).toBe("u2")
+    })
+  }
+
+  for (const [change, laterPages, before] of [
+    ["a prompt from another client", [page([liveStep, toolStep, runningPrompt, { id: "context-for-u2", sessionID: sourceSession.id, role: "synthetic", text: "Context", time: { created: 2 } }, ended, assistant("a1", 2, "stop"), user("u1")])], "context-for-u2"],
+    ["a revert of the read's newest record", [page([assistant("a1", 2, "stop"), user("u1")])], null],
+  ] as const) {
+    test(`keeps the idle snapshot after ${change} lands while the history read is held`, async () => {
+      cursorMessagePages = [page([ended, assistant("a1", 2, "stop"), user("u1")])]
+      afterMessagePageRead = () => {
+        afterMessagePageRead = null
+        cursorMessagePages = [...laterPages]
+      }
+      const { fork } = await setupFork([], "idle")
+
+      const result = fork()
+
+      if (before) {
+        expect(await result).toEqual(sessionForkResult)
+        expect(replyCalls.find(({ method }) => method === "session.fork")?.params.messageID).toBe(before)
+      } else {
+        await expect(result).rejects.toThrow("Session history changed")
+        expect(replyCalls.some(({ method }) => method === "session.fork")).toBe(false)
+      }
+    })
+  }
+
+  test("leaves out a turn another client started before the idle snapshot's history read", async () => {
+    cursorMessagePages = [page([toolStep, runningPrompt, ended, assistant("a1", 2, "stop"), user("u1")])]
+    const { fork } = await setupFork([], "idle")
+
+    expect(await fork()).toEqual(sessionForkResult)
+
+    expect(replyCalls.find(({ method }) => method === "session.fork")?.params.messageID).toBe("u2")
+  })
+
+  const failedCompaction: Message = { id: "failed-compaction", role: "compaction", sessionID: sourceSession.id, time: { created: 3 }, reason: "auto", status: "failed", summary: "" }
+  for (const [name, remainder, before] of [
+    ["copies the idle transcript whole", [assistant("a1", 2, "stop")], undefined],
+    ["keeps a settled step when auto-compaction stopped the idle turn", [assistant("a1", 2, "tool-calls"), failedCompaction], "failed-compaction"],
+  ] as const) {
+    test(name, async () => {
+      const { fork } = await setupFork([user("u1"), ...remainder], "idle")
+
+      await fork()
+
+      expect(replyCalls).toEqual([{
+        method: "session.fork",
+        params: { sessionID: sourceSession.id, messageID: before, directory: sourceSession.directory },
+      }])
+    })
+  }
+
+  test("refuses when no turn has finished", async () => {
+    cursorMessagePages = [page([liveStep, toolStep], "1"), page([runningPrompt], "2"), page([])]
+    sessionMessageRead = (_sessionId, id) => {
+      if (id !== "u2") throw notFound("Message")
+      return { info: runningPrompt, parts: [] }
+    }
+    const { NothingToForkError } = await import("./session-actions")
+    const { fork } = await setupFork(activeTurn)
+
+    await expect(fork()).rejects.toThrow(NothingToForkError)
+    expect(replyCalls.map(({ method, params }) => [method, params.cursor ?? params.messageID])).toEqual([
+      ["session.messages", undefined], ["session.messages", "1"], ["session.messages", "2"], ["session.message", "u2"],
+    ])
     expect(selectedSessions).toEqual([])
   })
 
-  // OpenCode 2 opens turns without a user prompt too; the lookup must not
-  // treat those openers as part of the finished turn before them.
-  // SAFETY: the boundary lookup reads only role, time, and metadata; this
-  // fixture carries exactly the synthetic report fields readSubagentRun parses.
-  const subagentReport = {
+  for (const [failure, olderPage, error] of [
+    ["rejects", new Error("message read failed"), "message read failed"],
+    ["repeats its cursor", page([runningPrompt], "1"), "Session history pagination made no progress"],
+    ["is empty with more history promised", page([], "2"), "Session history pagination made no progress"],
+    ["looks terminal after its cursor anchor was deleted", page([]), "MessageNotFoundError"],
+  ] as const) {
+    test(`reports a history error when an older page ${failure}`, async () => {
+      cursorMessagePages = [page([liveStep, toolStep], "1"), olderPage]
+      const { fork } = await setupFork(activeTurn)
+
+      await expect(fork()).rejects.toThrow(error)
+      expect(replyCalls.some((call) => call.method === "session.fork")).toBe(false)
+      expect(selectedSessions).toEqual([])
+    })
+  }
+
+  for (const [outcome, firstPage] of [
+    ["returns a page", page([liveStep, toolStep], "1")],
+    ["rejects", new Error("message read failed")],
+  ] as const) {
+    test(`stops quietly after switching away and back even if the old read ${outcome}`, async () => {
+      cursorMessagePages = [firstPage, page([runningPrompt, assistant("a1", 2, "stop")])]
+      const { fork } = await setupFork(activeTurn)
+      let release = () => {}
+      messageReadGate = new Promise<void>((resolve) => { release = resolve })
+      try {
+        const result = fork()
+        switchRuntimeEndpoint({ apiBaseUrl: "http://other-runtime.test", runtimeKey: "other-runtime" })
+        switchRuntimeEndpoint({ apiBaseUrl: "http://fork-runtime.test", runtimeKey: "fork-runtime" })
+        release()
+        expect(await result).toBeNull()
+        expect(replyCalls.map((call) => call.method)).toEqual(["session.messages"])
+        expect(selectedSessions).toEqual([])
+      } finally {
+        messageReadGate = null
+      }
+    })
+  }
+
+  const subagentReport: Message = {
     id: "msg-subagent-report",
     role: "synthetic",
     sessionID: sourceSession.id,
     time: { created: 1 },
     metadata: { source: "subagent", childID: "child-1", state: "completed" },
     text: "<subagent>\nchild done\n</subagent>",
-  } as Message
-  // SAFETY: the boundary lookup reads only role and time; compaction is a
-  // TURN_BOUNDARY_ROLES member, so no other Message field is dereferenced.
-  const compactionOpener = {
+  }
+  const compactionOpener: Message = {
     id: "msg-compaction-opener",
     role: "compaction",
     sessionID: sourceSession.id,
     time: { created: 1 },
-  } as Message
-  // SAFETY: the boundary lookup reads only role and time; shell is a
-  // TURN_BOUNDARY_ROLES member, so no other Message field is dereferenced.
-  const shellOpener = {
+    reason: "manual", status: "completed", summary: "Earlier context",
+  }
+  const shellOpener: Message = {
     id: "msg-shell-opener",
     role: "shell",
     sessionID: sourceSession.id,
     time: { created: 1 },
-  } as Message
+    shellID: "shell-1", command: "pwd", status: "running",
+  }
   const shellCompletion: Message = {
     id: "msg-shell-completion",
     role: "synthetic",
@@ -3314,90 +4393,30 @@ describe("forkFromLastCompletedTurn", () => {
     text: "<shell>\ndone\n</shell>",
   }
 
-  test("finds the finished reply when the running turn resumed from a background subagent", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2), subagentReport, message("a-live", "assistant")]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
+  for (const [name, tail, before] of [
+    // OpenCode 2 opens turns without a user prompt too; the lookup must not
+    // treat those openers as part of the finished turn before them.
+    ["cuts at a background subagent report that opens a turn", [subagentReport], "msg-subagent-report"],
+    ["cuts at a background command result that opens a turn", [shellCompletion], "msg-shell-completion"],
+    ["cuts at a compaction that opens a turn", [compactionOpener], "msg-compaction-opener"],
+    ["cuts at a shell run that opens a turn", [shellOpener], "msg-shell-opener"],
+    // OpenCode steers these into a turn that is still running: they arrive right
+    // after a step that ended on tool calls, so they do not open a new turn.
+    ["leaves a report steered into the running turn in the parent", [runningPrompt, toolStep, subagentReport], "u2"],
+    ["leaves a mid-turn compaction in the parent", [runningPrompt, toolStep, compactionOpener], "u2"],
+    ["leaves a prompt steered into the running turn in the parent", [runningPrompt, toolStep, user("u3")], "u2"],
+  ] as const) {
+    test(name, async () => {
+      const { fork } = await setupFork([user("u1"), assistant("a1", 2), ...tail, liveStep])
 
-  test("finds the finished reply when the running turn resumed from a background command", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2), shellCompletion, message("a-live", "assistant")]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
+      await fork()
 
-  test("finds the finished reply when the running turn was opened by a compaction", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2), compactionOpener, message("a-live", "assistant")]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
-
-  test("finds the finished reply when the running turn was opened by a shell run", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2), shellOpener, message("a-live", "assistant")]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
-
-  // OpenCode steers these into a turn that is still running: they arrive right
-  // after a step that ended on tool calls, so they do not open a new turn.
-  test("does not treat a report steered into the running turn as its opener", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [
-      message("u1", "user"),
-      message("a1", "assistant", 2, "stop"),
-      message("u2", "user"),
-      message("a2", "assistant", 3, "tool-calls"),
-      subagentReport,
-      message("a-live", "assistant"),
-    ]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
-
-  test("does not treat a compaction inside the running turn as its opener", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [
-      message("u1", "user"),
-      message("a1", "assistant", 2, "stop"),
-      message("u2", "user"),
-      message("a2", "assistant", 3, "tool-calls"),
-      compactionOpener,
-      message("a-live", "assistant"),
-    ]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
-
-  test("does not treat a prompt typed during the running turn as its opener", async () => {
-    const { findLastCompletedTurnMessageId } = await import("./session-actions")
-    const transcript = [
-      message("u1", "user"),
-      message("a1", "assistant", 2, "stop"),
-      message("u2", "user"),
-      message("a2", "assistant", 3, "tool-calls"),
-      message("u3", "user"),
-      message("a-live", "assistant"),
-    ]
-    expect(findLastCompletedTurnMessageId(transcript, true)).toBe("a1")
-  })
-
-  test("forks from the finished reply while a subagent-resumed turn streams", async () => {
-    const transcript = [message("u1", "user"), message("a1", "assistant", 2), subagentReport, message("a-live", "assistant")]
-    const source = createStore({}, {
-      session: [sourceSession],
-      message: { [sourceSession.id]: transcript },
-      session_status: { [sourceSession.id]: { type: "busy" } },
+      expect(replyCalls).toEqual([{
+        method: "session.fork",
+        params: { sessionID: sourceSession.id, messageID: before, directory: sourceSession.directory },
+      }])
     })
-    const { forkFromLastCompletedTurn, setActionRefs } = await import("./session-actions")
-    setActionRefs(createChildStores([[sourceSession.directory, source]]), () => sourceSession.directory)
-
-    await forkFromLastCompletedTurn(sourceSession.id)
-
-    // Cut at the subagent report: the finished reply is kept, the in-flight
-    // turn after it is not copied into the fork.
-    expect(replyCalls).toEqual([{
-      method: "session.fork",
-      params: { sessionID: sourceSession.id, messageID: "msg-subagent-report", directory: sourceSession.directory },
-    }])
-  })
+  }
 })
 
 describe("revertToMessage passes session directory", () => {
@@ -3408,6 +4427,8 @@ describe("revertToMessage passes session directory", () => {
     failingRevertSessionIds.clear()
     lostStageResponseSessionIds.clear()
     sessionReadErrorOnce = null
+    conversationOnlyRewindSupport = true
+    serverCapabilities.invalidate()
     stageRevertGate = null
     stageRevertGates.clear()
     messageReadGate = null
@@ -3425,6 +4446,76 @@ describe("revertToMessage passes session directory", () => {
       attachedFiles: [],
     })
   })
+
+  const operations = ["checkout", "remove", "link in one plan", "link across plans", "no collision"] as const
+  for (const operation of operations) {
+    test(`checks every session before a snapshot restore: ${operation}`, () => checkSnapshotRestore(operation))
+  }
+
+  async function checkSnapshotRestore(operation: typeof operations[number]) {
+    const root = await fsPromises.realpath(await fsPromises.mkdtemp(nodePath.join(os.tmpdir(), "openchamber-revert-")))
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim()
+      git("init", "-q")
+      const tracked = nodePath.join(root, "tracked.txt")
+      const exportsPath = nodePath.join(root, "exports")
+      await fsPromises.writeFile(tracked, "snapshot version")
+      await fsPromises.writeFile(exportsPath, "snapshot export file")
+      git("add", "tracked.txt", "exports")
+      const snapshotWithExport = git("write-tree")
+      git("rm", "--cached", "-f", "exports")
+      const snapshotWithoutExport = git("write-tree")
+      await fsPromises.unlink(exportsPath)
+      await fsPromises.mkdir(exportsPath)
+      await fsPromises.writeFile(nodePath.join(root, ".gitignore"), "exports/\n")
+      await fsPromises.writeFile(nodePath.join(root, "exports/report.csv"), "user export")
+      await fsPromises.writeFile(tracked, "current edit")
+      const parent = { ...sessionFixture("parent"), directory: root }
+      const child = { ...sessionFixture("child"), parentID: parent.id, directory: root }
+      const subfolder = nodePath.join(root, "app")
+      await fsPromises.mkdir(subfolder)
+      const peer = { ...sessionFixture("peer"), parentID: parent.id, directory: subfolder }
+      const prompt = (sessionID: string): Message => ({ id: `${sessionID}-prompt`, sessionID, role: "user", time: { created: 2 } })
+      const store = createStore({}, { session: [parent, child, peer], message: { [parent.id]: [prompt(parent.id)] } })
+      for (const session of [parent, child, peer]) {
+        sessionRecords.set(session.id, session)
+        sessionMessageRecords.set(session.id, [{ info: prompt(session.id), parts: [] }])
+      }
+      restorePaths.set(child.id, ["tracked.txt"])
+      // One plan wants to check out a file at exports, the other wants to
+      // remove that path. The current directory blocks both operations.
+      if (operation === "checkout") restorePaths.set(parent.id, ["exports"])
+      if (operation === "remove") restorePaths.set(peer.id, ["exports"])
+      if (operation === "link in one plan") restorePaths.set(child.id, ["tracked.txt", "alias", "alias/report.csv"])
+      if (operation === "link across plans") {
+        restorePaths.set(child.id, ["tracked.txt", "alias"])
+        restorePaths.set(peer.id, ["alias/report.csv"])
+      }
+      restoreWorkspaceFiles = async (sessionId) => {
+        if (sessionId === child.id) git("checkout", snapshotWithoutExport, "--", "tracked.txt")
+        if (operation === "checkout" && sessionId === parent.id) git("checkout", snapshotWithExport, "--", "exports")
+        if (operation === "remove" && sessionId === peer.id) await fsPromises.rm(exportsPath, { recursive: true })
+      }
+      const { setActionRefs, revertToMessage } = await import("./session-actions")
+      setActionRefs(createChildStores([[root, store]]), () => root)
+
+      const reverting = revertToMessage(parent.id, prompt(parent.id).id)
+      if (operation === "no collision") {
+        await reverting
+        expect(await fsPromises.readFile(tracked, "utf8")).toBe("snapshot version")
+      } else {
+        const error = operation.startsWith("link") ? "an overlapping restore path could introduce a link" : "Cannot restore exports"
+        await expect(reverting).rejects.toThrow(error)
+        expect(replyCalls.filter((call) => call.method === "session.revert.stage")).toEqual([])
+        expect(await fsPromises.readFile(tracked, "utf8")).toBe("current edit")
+      }
+      expect(await fsPromises.readFile(nodePath.join(root, "exports/report.csv"), "utf8")).toBe("user export")
+    } finally {
+      restorePaths.clear()
+      restoreWorkspaceFiles = undefined
+      await fsPromises.rm(root, { recursive: true, force: true })
+    }
+  }
 
   test("waits for the pending revert before sending a new prompt", async () => {
     const session = sessionFixture("session-a")
@@ -3452,6 +4543,186 @@ describe("revertToMessage passes session directory", () => {
     await Promise.all([reverting, sending])
     expect(sentBeforeStage).toBe(false)
     expect(sent).toBe(true)
+  })
+
+  for (const [support, message] of [
+    [false, "cannot guarantee a conversation-only rewind"],
+    [undefined, "Could not determine whether conversation-only rewind is available"],
+  ] as const) {
+    test(`${support === false ? "refuses" : "holds"} conversation-only rewind before mutation when server support is ${support === false ? "absent" : "unknown"}`, async () => {
+      const session = sessionFixture("conversation-capability")
+      const prompt: Message = { id: "prompt", sessionID: session.id, role: "user", time: { created: 2 } }
+      const store = createStore({}, { session: [session], message: { [session.id]: [prompt] } })
+      sessionRecords.set(session.id, session)
+      const { setActionRefs, revertToMessage } = await import("./session-actions")
+      setActionRefs(createChildStores([[session.directory, store]]), () => session.directory)
+      conversationOnlyRewindSupport = support
+      openchamberRouteRequests.length = 0
+
+      await expect(revertToMessage(session.id, prompt.id, { files: false })).rejects.toThrow(message)
+      expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/conversation-only"))).toEqual([])
+      expect(replyCalls.filter(({ method }) => method === "session.revert.stage")).toEqual([])
+    })
+  }
+
+  for (const stagedIn of [null, "parent", "child", "grandchild"] as const) {
+    test(stagedIn ? `keeps every session and file unchanged when ${stagedIn} has a staged file rewind` : "refuses an affected cascade without changing any session or workspace bytes", async () => {
+      const directory = await fsPromises.mkdtemp(nodePath.join(os.tmpdir(), "conversation-rewind-"))
+      const files = ["tracked.txt", "untracked.txt", "ignored.txt"]
+      const bytes = Buffer.from([0, 1, 13, 10, 255])
+      const path = (file: string) => nodePath.join(directory, file)
+      try {
+        execFileSync("git", ["init", "-q"], { cwd: directory })
+        await fsPromises.writeFile(path(".gitignore"), "ignored.txt\n")
+        for (const file of files) await fsPromises.writeFile(path(file), bytes)
+        execFileSync("git", ["add", "tracked.txt"], { cwd: directory })
+        const existingRevert = { messageID: "old-cut", snapshot: "original", files: [{ file: "tracked.txt", patch: "", additions: 0, deletions: 1, status: "modified" as const }] }
+        const sessions = ["parent", "child", "grandchild"].map((id, index, ids) => {
+          const session = { ...sessionFixture(id), directory, parentID: ids[index - 1] }
+          return id === stagedIn ? { ...session, revert: existingRevert } : session
+        })
+        const prompt = (sessionID: string): Message => ({ id: `${sessionID}-prompt`, sessionID, role: "user", time: { created: 2 } })
+        const store = createStore({}, { session: sessions, message: { parent: [prompt("parent")] } })
+        for (const session of sessions) {
+          sessionRecords.set(session.id, session)
+          sessionMessageRecords.set(session.id, [{ info: prompt(session.id), parts: [] }])
+        }
+        const { setActionRefs, revertToMessage } = await import("./session-actions")
+        setActionRefs(createChildStores([[directory, store]]), () => directory)
+        openchamberRouteRequests.length = 0
+        restoreWorkspaceFiles = async () => { await fsPromises.writeFile(path("tracked.txt"), "overwritten by file rewind") }
+
+        const result = revertToMessage("parent", "parent-prompt", { files: false })
+        await expect(result).rejects.toThrow("cannot safely change several sessions together")
+        expect([...sessionRecords.values()]).toEqual(sessions)
+        expect(inputState.pendingSessionRestores.size).toBe(0)
+        expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/conversation-only"))).toEqual([])
+        for (const file of files) expect(await fsPromises.readFile(path(file))).toEqual(bytes)
+        expect(openchamberRouteRequests.filter(({ path }) => path.startsWith("/api/fs/reverted-folders"))).toEqual([])
+        expect(replyCalls.filter(({ method }) => method === "session.revert.stage")).toEqual([])
+      } finally {
+        restoreWorkspaceFiles = undefined
+        await fsPromises.rm(directory, { recursive: true, force: true })
+      }
+    })
+  }
+
+  test("redo and restore keep a conversation-only boundary out of the file rewind paths after reload", async () => {
+    const parent = sessionFixture("parent")
+    const olderChild: Session = {
+      ...sessionFixture("child"), parentID: parent.id,
+      revert: { messageID: "earlier-child", snapshot: "child-snapshot", files: [{ file: "shared.txt", patch: "", additions: 0, deletions: 1, status: "modified" }] },
+    }
+    const first: Message = { id: "first", sessionID: parent.id, role: "user", time: { created: 10 } }
+    const second: Message = { ...first, id: "second", time: { created: 20 } }
+    const store = createStore({}, { session: [parent, olderChild], message: { parent: [first, second] } })
+    sessionRecords.set(parent.id, parent)
+    sessionRecords.set(olderChild.id, olderChild)
+    sessionMessageRecords.set(olderChild.id, [{ info: { ...first, id: "earlier-child", sessionID: olderChild.id, time: { created: 2 } }, parts: [] }])
+    const { setActionRefs, revertToMessage, clearStagedRevert } = await import("./session-actions")
+    setActionRefs(createChildStores([[parent.directory, store]]), () => parent.directory)
+    openchamberRouteRequests.length = 0
+
+    await revertToMessage(parent.id, first.id, { files: false })
+    // The server record outlives a renderer that has lost the mode (or its detail record).
+    store.setState({ session: [{ ...parent, revert: { messageID: first.id } }, olderChild] })
+    await revertToMessage(parent.id, second.id, { redoFrom: first.id })
+    expect(sessionRecords.get(parent.id)?.revert?.messageID).toBe(second.id)
+    await clearStagedRevert(parent.id)
+    await clearStagedRevert(parent.id) // A second window can still show the Restore button.
+
+    expect(sessionRecords.get(parent.id)?.revert).toBeUndefined()
+    expect(sessionRecords.get(olderChild.id)).toEqual(olderChild)
+    expect(replyCalls.filter(({ method }) => method.startsWith("session.revert"))).toEqual([])
+    const requests = [{ messageID: first.id }, { messageID: second.id, expectedMessageID: first.id }, { messageID: second.id, clear: true }]
+    expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/") || path.startsWith("/api/fs/reverted-folders")))
+      .toEqual(requests.map((body) => ({ path: "/api/session/parent/revert/conversation-only", body })))
+  })
+
+  for (const [runtime, support, error] of [
+    ["stock", false, "cannot guarantee a conversation-only rewind"],
+    ["unknown", undefined, "Could not determine whether conversation-only rewind is available"],
+  ] as const) {
+    test(`a persisted conversation-only marker cannot bypass ${runtime} capability authority on restore`, async () => {
+      const marker = { messageID: "conversation-cut", partID: "openchamber:conversation-revert:v1" }
+      const session = { ...sessionFixture(`restore-${runtime}`), revert: marker }
+      const store = createStore({}, { session: [session] })
+      sessionRecords.set(session.id, session)
+      const { setActionRefs, clearStagedRevert } = await import("./session-actions")
+      setActionRefs(createChildStores([[session.directory, store]]), () => session.directory)
+      conversationOnlyRewindSupport = support
+      openchamberRouteRequests.length = 0
+
+      await expect(clearStagedRevert(session.id)).rejects.toThrow(error)
+      expect(sessionRecords.get(session.id)?.revert).toEqual(marker)
+      expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/conversation-only"))).toEqual([])
+    })
+  }
+
+  for (const [upstream, support, directory] of [
+    ["a v2.11.0 host", "legacy", "/repo"],
+    ["a v2.11.0 paired machine", "legacy", "/nodes/aaaaaaaaaaaa/repo"],
+    ["a v2.11.0 space", "legacy", "/spaces/a1b2c3d4e5f6/repo"],
+    ["VS Code with a capable upstream", true, "/repo"],
+  ] as const) {
+    test(`stages, redoes and restores a conversation-only cut without the file rewind path on ${upstream}`, async () => {
+      const session = { ...sessionFixture("conversation-cut"), directory }
+      const first: Message = { id: "first", sessionID: session.id, role: "user", time: { created: 10 } }
+      const second: Message = { ...first, id: "second", time: { created: 20 } }
+      const store = createStore({}, { session: [session], message: { [session.id]: [first, second] } })
+      sessionRecords.set(session.id, session)
+      const { setActionRefs, revertToMessage, clearStagedRevert } = await import("./session-actions")
+      setActionRefs(createChildStores([[directory, store]]), () => directory)
+      conversationOnlyRewindSupport = support
+      openchamberRouteRequests.length = 0
+
+      await revertToMessage(session.id, first.id, { files: false })
+      expect(sessionRecords.get(session.id)?.revert?.messageID).toBe(first.id)
+      await revertToMessage(session.id, second.id, { redoFrom: first.id })
+      expect(sessionRecords.get(session.id)?.revert?.messageID).toBe(second.id)
+      await clearStagedRevert(session.id)
+      expect(sessionRecords.get(session.id)?.revert).toBeUndefined()
+
+      const requests = [{ messageID: first.id }, { messageID: second.id, expectedMessageID: first.id }, { messageID: second.id, clear: true }]
+      expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/") || path.startsWith("/api/fs/reverted-folders")))
+        .toEqual(requests.map((body) => ({ path: `/api/session/${session.id}/revert/conversation-only`, body })))
+      expect(replyCalls.filter(({ method }) => method.startsWith("session.revert"))).toEqual([])
+    })
+  }
+
+  test("blocks redo and restore of an existing conversation-only cut when /api/version answers 404", async () => {
+    const marker = { messageID: "first", partID: "openchamber:conversation-revert:v1" }
+    const first: Message = { id: "first", sessionID: "restore-404", role: "user", time: { created: 10 } }
+    const second: Message = { id: "second", sessionID: "restore-404", role: "user", time: { created: 20 } }
+    const session = { ...sessionFixture("restore-404"), revert: marker }
+    const store = createStore({}, { session: [session], message: { [session.id]: [first, second] } })
+    sessionRecords.set(session.id, session)
+    const { setActionRefs, revertToMessage, clearStagedRevert } = await import("./session-actions")
+    setActionRefs(createChildStores([[session.directory, store]]), () => session.directory)
+    conversationOnlyRewindSupport = 404
+    openchamberRouteRequests.length = 0
+
+    await expect(revertToMessage(session.id, second.id, { redoFrom: first.id })).rejects.toThrow("cannot guarantee a conversation-only rewind")
+    await expect(clearStagedRevert(session.id)).rejects.toThrow("cannot guarantee a conversation-only rewind")
+    expect(openchamberRouteRequests.filter(({ path }) => path.includes("/revert/conversation-only"))).toEqual([])
+  })
+
+  test("commits a staged revert when the global snapshot is stale and only the live store has the marker", async () => {
+    const session = sessionFixture("stale-global-revert")
+    const message: Message = { id: "msg_1", sessionID: session.id, role: "user", time: { created: 1 } }
+    const staged = { ...session, revert: { messageID: message.id } }
+    const store = createStore({}, { session: [staged], message: { [session.id]: [message] } })
+    sessionRecords.set(session.id, staged)
+    const previousGlobal = globalActiveSessions
+    globalActiveSessions = [session]
+    try {
+      const { setActionRefs, commitStagedRevert } = await import("./session-actions")
+      setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+      await commitStagedRevert(session.id, "/test/project")
+      expect(commitRevertCalls).toBe(1)
+    } finally {
+      globalActiveSessions = previousGlobal
+    }
   })
 
   test("waits before committing a revert for non-prompt input", async () => {
@@ -4280,10 +5551,22 @@ describe("replyToForm applies the composer selection", () => {
     expect(selectionPicks.settled).toEqual(["session-a:openai/gpt-6"])
   })
 
+  test("[issue-7456] a model the composer only shows is not applied to the answer", async () => {
+    mainSessionId = "session-a"
+    seedSession("session-a")
+    listedAgents = ["build"]
+    configState = { currentProviderId: "openai", currentModelId: "gpt-6", currentVariant: "high", currentAgentName: "build" }
+
+    await replyInMainChat()
+
+    expect(replyMethods()).toEqual(["form.reply"])
+  })
+
   test("an explicit Default takes the session off its effort", async () => {
     mainSessionId = "session-a"
     seedSession("session-a", { model: { ...SESSION_MODEL, variant: "high" } })
     configState = { currentProviderId: "anthropic", currentModelId: "claude-3", currentVariant: "high", variantOverride: null, currentAgentName: "build" }
+    selectionPicks.models.set("session-a", { providerId: "anthropic", modelId: "claude-3" })
     listedAgents = ["build"]
 
     await replyInMainChat()
@@ -4297,6 +5580,7 @@ describe("replyToForm applies the composer selection", () => {
     seedSession("session-a")
     configState = { currentProviderId: "openai", currentModelId: "gpt-6" }
     selectionApplyError = new Error("model switch failed")
+    selectionPicks.models.set("session-a", { providerId: "openai", modelId: "gpt-6" })
 
     await expect(replyInMainChat()).rejects.toThrow("model switch failed")
 
@@ -4310,6 +5594,7 @@ describe("replyToForm applies the composer selection", () => {
     // The server read fails; the cache alone already matches the pick.
     sessionRecords.clear()
     configState = { currentProviderId: "anthropic", currentModelId: "claude-3" }
+    selectionPicks.models.set("session-a", { providerId: "anthropic", modelId: "claude-3" })
 
     await replyInMainChat()
 
@@ -4504,6 +5789,7 @@ describe("replyToForm applies the composer selection", () => {
   test("an unknown root reads its record from the server and answers with the composer (#6053)", async () => {
     mainSessionId = "session-a"
     configState = { currentProviderId: "openai", currentModelId: "gpt-6", currentAgentName: "build" }
+    selectionPicks.models.set("session-a", { providerId: "openai", modelId: "gpt-6" })
     fetchedSessionRecords.set("session-a", {
       ...sessionFixture("session-a"),
       directory: "/owned/root",
@@ -4525,6 +5811,7 @@ describe("replyToForm applies the composer selection", () => {
   test("an unknown review session reads its record from the server and gets composer semantics (#6555)", async () => {
     mainSessionId = "session-a"
     configState = { currentProviderId: "google", currentModelId: "gemini", currentVariant: "max", currentAgentName: "review" }
+    selectionPicks.models.set("session-a", { providerId: "google", modelId: "gemini" })
     fetchedSessionRecords.set("session-a", {
       ...sessionFixture("session-a"),
       directory: "/owned/review",
@@ -4589,6 +5876,7 @@ describe("replyToForm applies the composer selection", () => {
   test("an open review session answers with the composer's selection despite parentID (#6555)", async () => {
     mainSessionId = "session-a"
     configState = { currentProviderId: "google", currentModelId: "gemini", currentVariant: "max", currentAgentName: "review" }
+    selectionPicks.models.set("session-a", { providerId: "google", modelId: "gemini" })
     seedSession("session-a", {
       parentID: "session-parent",
       model: SESSION_MODEL,
@@ -4639,6 +5927,7 @@ describe("replyToForm applies the composer selection", () => {
       seedSession("session-a")
       configState = { currentProviderId: "openai", currentModelId: "gpt-6" }
       const form = buildForm("q-1", "session-a")
+      selectionPicks.models.set("session-a", { providerId: "openai", modelId: "gpt-6" })
       const store = createStore({}, { form: { "session-a": [form] } })
       let release = () => {}
       let started = () => {}
@@ -4751,6 +6040,57 @@ describe("form dismissal clears pending state without the SSE echo (issues #2911
     expect(store.getState().form["session-a"]).toBe(undefined)
   })
 
+  for (const action of ["reply", "cancel"] as const) {
+    test(`a late ${action} leaves a form that took the same id, and one replaced before the request is not sent to`, async () => {
+      const next: FormRequest = { ...buildForm("q-1", "session-a"), title: "Another question" }
+      sessionRecords.set("session-a", sessionFixture("session-a"))
+      const { resetGlobalBlockingRequests, useGlobalBlockingRequestsStore } = await import("./global-blocking-requests")
+      const { setActionRefs, cancelForm, replyToForm } = await import("./session-actions")
+      const run = () => action === "reply" ? replyToForm("session-a", "q-1", { choice: true }) : cancelForm("session-a", "q-1")
+      const seed = () => {
+        const form = buildForm("q-1", "session-a")
+        const store = createStore({}, { session: [sessionFixture("session-a")], form: { "session-a": [form] } })
+        setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+        const index = (value: FormRequest) => useGlobalBlockingRequestsStore.setState({
+          bySession: new Map([["session-a", { directory: "/test/project", permissions: [], forms: [value], pages: [] }]]),
+        })
+        index(form)
+        const replace = () => {
+          store.setState({ form: { "session-a": [next] } })
+          index(next)
+        }
+        const kept = () => [store.getState().form["session-a"], useGlobalBlockingRequestsStore.getState().bySession.get("session-a")?.forms.map(({ title }) => title)]
+        return { replace, kept }
+      }
+      const outcome = (promise: Promise<void>) => promise.then(() => "done", (error: Error) => error.message)
+      try {
+        for (const refusal of [null, Object.assign(new Error("settled"), { tag: "FormAlreadySettledError" })]) {
+          formReplyError = formCancelError = refusal
+          const { replace, kept } = seed()
+          formReplyGate = replace
+          expect(await outcome(run())).toBe(refusal ? "settled" : "done")
+          expect(kept()).toEqual([[next], ["Another question"]])
+        }
+        formReplyGate = null
+        formReplyError = formCancelError = null
+        replyCalls.length = 0
+        const { replace, kept } = seed()
+        setConfigConnected(false)
+        const waiting = outcome(run())
+        replace()
+        setConfigConnected(true)
+        expect(await waiting).toContain("Form request not found")
+        expect(replyCalls.filter(({ method }) => method.startsWith("form."))).toEqual([])
+        expect(kept()).toEqual([[next], ["Another question"]])
+      } finally {
+        formReplyGate = null
+        formReplyError = formCancelError = null
+        setConfigConnected(true)
+        resetGlobalBlockingRequests()
+      }
+    })
+  }
+
   test("dismissOpenFormsForSession leaves the store cleared when the reject succeeds", async () => {
     const form = buildForm("q-root", "session-a")
     const store = createStore({}, {
@@ -4852,7 +6192,7 @@ describe("blocking request reply routing and stale recovery (issue OPE-236)", ()
     expect(replyCalls[0]?.params.requestID).toBe("perm-wt")
   })
 
-  test("falls back to the containing store key when the session record carries no directory", async () => {
+  test("uses the asking session's store when another folder holds the same form ID", async () => {
     const form = buildForm("q-1", "session-a")
     const store = createStore({}, {
       session: [{ id: "session-a" } as Session],
@@ -4860,7 +6200,10 @@ describe("blocking request reply routing and stale recovery (issue OPE-236)", ()
     })
     // SAFETY: mirrors the session slice this store already holds.
     sessionRecords.set("session-a", { id: "session-a" } as Session)
-    const childStores = createChildStores([["/test/project", store]])
+    const other = createStore({}, {
+      form: { "session-other": [buildForm("q-1", "session-other")] },
+    })
+    const childStores = createChildStores([["/other/project", other], ["/test/project", store]])
 
     const { setActionRefs, replyToForm } = await import("./session-actions")
     setActionRefs(childStores, () => "/test/project", enqueueMaterialization)
@@ -5515,6 +6858,42 @@ describe("dismissOpenFormsForSession", () => {
     expect(store.getState().form["session-a"]).toEqual([question])
     expect(store.getState().form["session-child"]).toBe(undefined)
   })
+
+  test("leaves ownWork worker, worker grandchild, and workflow-agent forms open on parent send", async () => {
+    const workerForm = buildForm("q-worker", "session-worker")
+    const grandchildForm = buildForm("q-grandchild", "session-worker-sub")
+    const workflowForm = buildForm("q-workflow", "session-workflow")
+    const store = createStore({}, {
+      session: [
+        sessionFixture("session-a"),
+        {
+          ...sessionFixture("session-worker"),
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "operator-child", parentID: "session-a" } },
+        },
+        { ...sessionFixture("session-worker-sub"), parentID: "session-worker" },
+        {
+          ...sessionFixture("session-workflow"),
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "workflow-agent", parentID: "session-a" } },
+        },
+      ],
+      form: {
+        "session-worker": [workerForm],
+        "session-worker-sub": [grandchildForm],
+        "session-workflow": [workflowForm],
+      },
+    })
+    for (const session of store.getState().session) sessionRecords.set(session.id, session)
+    const { setActionRefs, dismissOpenFormsForSession } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+
+    expect(await dismissOpenFormsForSession("session-a")).toEqual({ dismissed: false, deferred: [] })
+    expect(replyCalls.filter((call) => call.method === "form.cancel")).toHaveLength(0)
+    expect(store.getState().form["session-worker"]).toEqual([workerForm])
+    expect(store.getState().form["session-worker-sub"]).toEqual([grandchildForm])
+    expect(store.getState().form["session-workflow"]).toEqual([workflowForm])
+  })
 })
 
 describe("deferQuestionsAfterSend", () => {
@@ -5676,6 +7055,72 @@ describe("dismissOpenPermissionsForSession", () => {
     permissionReplyError = null
   })
 
+  test("sending dismisses recovered requests behind a cold ancestor in another directory", async () => {
+    const previousSessions = globalActiveSessions
+    const previousProjects = useProjectsStore.getState().projects
+    const parent = { ...sessionFixture("cold-root"), directory: "/test/project" }
+    const middle = { ...sessionFixture("cold-middle"), directory: "/cold/middle", parentID: parent.id }
+    const child = { ...sessionFixture("cold-child"), directory: "/cold/child", parentID: middle.id }
+    const worker = {
+      ...sessionFixture("cold-worker"), directory: child.directory, parentID: middle.id,
+      metadata: { openchamber: { kind: "operator-child", parentID: middle.id } },
+    }
+    const workerChild = { ...sessionFixture("cold-worker-child"), directory: child.directory, parentID: worker.id }
+    const form = buildForm("question", child.id)
+    const permission = buildPermission("allow", child.id)
+    const workerForm = buildForm("worker-question", workerChild.id)
+    const workerPermission = buildPermission("worker-allow", workerChild.id)
+    const locationForm = buildForm("elicitation", "global")
+    const parentStore = createStore({}, { session: [parent] })
+    const childStore = createStore({ [child.id]: [permission], [workerChild.id]: [workerPermission] }, {
+      session: [],
+      form: { [child.id]: [form], [workerChild.id]: [workerForm], global: [locationForm] },
+    })
+    const { setActionRefs, dismissOpenFormsForSession, dismissOpenPermissionsForSession } = await import("./session-actions")
+    setActionRefs(createChildStores([[parent.directory, parentStore], [child.directory, childStore]]), () => parent.directory)
+    globalActiveSessions = [parent, middle, child, worker, workerChild]
+    useProjectsStore.setState({ projects: [{ id: "cold-child-project", path: child.directory, addedAt: 1 }] })
+    try {
+      expect(await dismissOpenFormsForSession(parent.id)).toEqual({ dismissed: true, deferred: [] })
+      expect(await dismissOpenPermissionsForSession(parent.id)).toBe(true)
+      expect(replyCalls.map((call) => [call.method, call.params.sessionID, call.params.directory])).toEqual([
+        ["form.cancel", child.id, child.directory],
+        ["permission.reply", child.id, child.directory],
+      ])
+      expect(childStore.getState().form).toEqual({ [workerChild.id]: [workerForm], global: [locationForm] })
+      expect(childStore.getState().permission).toEqual({ [workerChild.id]: [workerPermission] })
+    } finally {
+      globalActiveSessions = previousSessions
+      useProjectsStore.setState({ projects: previousProjects })
+    }
+  })
+
+  test("rejecting on send leaves a different session's same-ID permission answerable", async () => {
+    const first = sessionFixture("asking-first")
+    const second = { ...sessionFixture("asking-second"), directory: "/other/project" }
+    const firstPermission = buildPermission("same", first.id)
+    const secondPermission = buildPermission("same", second.id)
+    const firstStore = createStore({ [first.id]: [firstPermission] }, { session: [first] })
+    const secondStore = createStore({ [second.id]: [secondPermission] }, { session: [second] })
+    sessionRecords.set(first.id, first)
+    sessionRecords.set(second.id, second)
+    const { setActionRefs, dismissOpenPermissionsForSession, respondToPermission } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", firstStore], [second.directory, secondStore]]), () => "/test/project")
+    try {
+      expect(await dismissOpenPermissionsForSession(first.id)).toBe(true)
+      expect(firstStore.getState().permission[first.id]).toBeUndefined()
+      expect(secondStore.getState().permission[second.id]).toEqual([secondPermission])
+      await respondToPermission(second.id, secondPermission.id, "once")
+      expect(replyCalls.map((call) => [call.params.sessionID, call.params.requestID, call.params.reply])).toEqual([
+        [first.id, "same", "reject"],
+        [second.id, "same", "once"],
+      ])
+    } finally {
+      sessionRecords.delete(first.id)
+      sessionRecords.delete(second.id)
+    }
+  })
+
   test("returns false and rejects nothing when no permissions are pending", async () => {
     const store = createStore({}, { session: [{ id: "session-a", time: { created: 1 } } as Session] })
     const childStores = createChildStores([["/test/project", store]])
@@ -5803,6 +7248,93 @@ describe("dismissOpenPermissionsForSession", () => {
     expect(worktreeStore.getState().permission["session-child"]).toEqual([childPermission])
     expect(worktreeStore.getState().permission["session-a"]).toBe(undefined)
   })
+
+  test("leaves ownWork worker, worker grandchild, worktree worker, and workflow-agent permissions open (#8474)", async () => {
+    const workerPerm = buildPermission("perm-worker", "session-worker")
+    const grandchildPerm = buildPermission("perm-grandchild", "session-worker-sub")
+    const worktreeWorkerPerm = buildPermission("perm-wt-worker", "session-wt-worker")
+    const workflowPerm = buildPermission("perm-workflow", "session-workflow")
+    const store = createStore({
+      "session-worker": [workerPerm],
+      "session-worker-sub": [grandchildPerm],
+      "session-workflow": [workflowPerm],
+    }, {
+      session: [
+        sessionFixture("session-a"),
+        {
+          ...sessionFixture("session-worker"),
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "operator-child", parentID: "session-a" } },
+        },
+        { ...sessionFixture("session-worker-sub"), parentID: "session-worker" },
+        {
+          ...sessionFixture("session-workflow"),
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "workflow-agent", parentID: "session-a" } },
+        },
+      ],
+    })
+    const worktreeStore = createStore({
+      "session-wt-worker": [worktreeWorkerPerm],
+    }, {
+      session: [
+        {
+          ...sessionFixture("session-wt-worker"),
+          directory: "/test/project/wt",
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "operator-child", parentID: "session-a" } },
+        },
+      ],
+    })
+    for (const session of [...store.getState().session, ...worktreeStore.getState().session]) sessionRecords.set(session.id, session)
+    const { setActionRefs, dismissOpenPermissionsForSession } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", store], ["/test/project/wt", worktreeStore]]), () => "/test/project")
+
+    const dismissed = await dismissOpenPermissionsForSession("session-a")
+
+    expect(dismissed).toBe(false)
+    expect(replyCalls.filter((call) => call.method === "permission.reply")).toHaveLength(0)
+    expect(store.getState().permission["session-worker"]).toEqual([workerPerm])
+    expect(store.getState().permission["session-worker-sub"]).toEqual([grandchildPerm])
+    expect(store.getState().permission["session-workflow"]).toEqual([workflowPerm])
+    expect(worktreeStore.getState().permission["session-wt-worker"]).toEqual([worktreeWorkerPerm])
+  })
+
+  test("rejects parent and native subagent permissions while keeping an ownWork worker permission open", async () => {
+    const rootPerm = buildPermission("perm-root", "session-a")
+    const subagentPerm = buildPermission("perm-subagent", "session-subagent")
+    const workerPerm = buildPermission("perm-worker", "session-worker")
+    const store = createStore({
+      "session-a": [rootPerm],
+      "session-subagent": [subagentPerm],
+      "session-worker": [workerPerm],
+    }, {
+      session: [
+        sessionFixture("session-a"),
+        { ...sessionFixture("session-subagent"), parentID: "session-a" },
+        {
+          ...sessionFixture("session-worker"),
+          parentID: "session-a",
+          metadata: { openchamber: { kind: "operator-child", parentID: "session-a" } },
+        },
+      ],
+    })
+    for (const session of store.getState().session) sessionRecords.set(session.id, session)
+    const { setActionRefs, dismissOpenPermissionsForSession } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+
+    const dismissed = await dismissOpenPermissionsForSession("session-a")
+
+    expect(dismissed).toBe(true)
+    const rejectedIds = replyCalls
+      .filter((call) => call.method === "permission.reply")
+      .map((call) => call.params.requestID)
+      .sort()
+    expect(rejectedIds).toEqual(["perm-root", "perm-subagent"])
+    expect(store.getState().permission["session-a"]).toBe(undefined)
+    expect(store.getState().permission["session-subagent"]).toBe(undefined)
+    expect(store.getState().permission["session-worker"]).toEqual([workerPerm])
+  })
 })
 
 describe("setSessionWorkState", () => {
@@ -5865,6 +7397,42 @@ describe("setSessionWorkState", () => {
     expect(await setSessionWorkState("ses-work", "/test/project", "done")).toBeNull()
 
     expect(globalUpsertedSessions).toHaveLength(0)
+  })
+
+  test("Done asks the server to drop the waiting sign the row shows, whatever the browser's clock says", async () => {
+    const { setSessionWorkState } = await import("./session-actions")
+    const turnSigns = { forMessageID: "msg_a", at: Date.now() + 60_000, waits_reader: true }
+    globalActiveSessions = [{ ...sessionFixture("ses-work"), metadata: { openchamber: { work: { state: "open" }, turnSigns } } }]
+    try {
+      await setSessionWorkState("ses-work", "/test/project", "done")
+
+      const request = openchamberRouteRequests.find((entry) => entry.path.endsWith("/ses-work/metadata"))
+      expect(request?.body).toMatchObject({ patch: { openchamber: { work: { state: "done" }, turnSigns: null } } })
+      expect(globalUpsertedSessions[0]).not.toHaveProperty("metadata.openchamber.turnSigns")
+    } finally {
+      globalActiveSessions = []
+    }
+  })
+
+  test("a session the sidebar shows is tracked with one request and shown as tracked before it answers", async () => {
+    const { setSessionWorkState } = await import("./session-actions")
+    globalActiveSessions = [{ ...sessionFixture("ses-work"), metadata: {} }]
+    replyCalls.length = 0
+    let shownBeforeAnswer = 0
+    beforeArchiveRouteResolve = () => {
+      shownBeforeAnswer = globalUpsertedSessions.length
+    }
+    try {
+      const updated = await setSessionWorkState("ses-work", "/test/project", "open")
+
+      expect(replyCalls.filter((call) => call.method === "session.get")).toHaveLength(0)
+      expect(openchamberRouteRequests.filter((entry) => entry.path.endsWith("/ses-work/metadata"))).toHaveLength(1)
+      expect(shownBeforeAnswer).toBe(1)
+      expect(globalUpsertedSessions[0]).toMatchObject({ metadata: { openchamber: { work: { state: "open" } } } })
+      expect(updated?.metadata).toEqual({ openchamber: { work: { state: "open" } } })
+    } finally {
+      globalActiveSessions = []
+    }
   })
 });
 
@@ -6045,4 +7613,146 @@ describe("a session created with a title", () => {
     const created = replyCalls.find((call) => call.method === "session.create")
     expect(created?.params.metadata).toBeUndefined()
   })
+})
+
+describe("replies and the cross-directory request index", () => {
+  const taggedError = (tag: string, status?: number) => Object.assign(new Error(tag), { tag, status })
+  const waiting = (id: string) => ({ id, sessionID: "session-a", title: "Questions" })
+  const asking = (id: string) => ({ id, sessionID: "session-a", action: "bash", resources: ["ls"] })
+  const hostRead = (sessionID: string, pending: { forms?: ReturnType<typeof waiting>[]; permissions?: ReturnType<typeof asking>[] }) =>
+    async () => ({ sessions: {}, pending: { [sessionID]: { forms: [], permissions: [], pages: [], ...pending } }, serverTime: 0 })
+  const seed = async (sessionID: string, pending: Parameters<typeof hostRead>[1], directory = "/test/project") => {
+    const { readHostBlockingRequestsSnapshot } = await import("./global-blocking-requests")
+    await readHostBlockingRequestsSnapshot(hostRead(sessionID, pending), () => directory)
+  }
+  const indexed = async (kind: "forms" | "permissions") => {
+    const { useGlobalBlockingRequestsStore } = await import("./global-blocking-requests")
+    return (useGlobalBlockingRequestsStore.getState().bySession.get("session-a")?.[kind] ?? []).map((request) => request.id)
+  }
+  const rejectionOf = (sent: Promise<void>) => sent.then(() => null, (caught: Error) => caught)
+  const actions = async () => {
+    const module = await import("./session-actions")
+    module.setActionRefs(createChildStores([]), () => "/test/project")
+    return module
+  }
+
+  beforeEach(async () => {
+    const { resetGlobalBlockingRequests } = await import("./global-blocking-requests")
+    resetGlobalBlockingRequests()
+    replyCalls.length = 0
+    formReplyError = null
+    formCancelError = null
+    permissionReplyError = null
+    sessionRecords.clear()
+    fetchedSessionRecords.clear()
+    sessionRecords.set("session-a", sessionFixture("session-a"))
+  })
+  afterEach(async () => {
+    const { resetGlobalBlockingRequests } = await import("./global-blocking-requests")
+    resetGlobalBlockingRequests()
+    formReplyError = null
+    formCancelError = null
+    permissionReplyError = null
+    sessionRecords.clear()
+    fetchedSessionRecords.clear()
+  })
+
+  for (const [outcome, error] of [
+    ["succeeded", null],
+    ["found the form already settled", taggedError("FormAlreadySettledError", 409)],
+    ["found the form gone", taggedError("FormNotFoundError", 404)],
+  ] as const) {
+    for (const action of ["replyToForm", "cancelForm"] as const) {
+      test(`${action} that ${outcome} settles the form for good`, async () => {
+        const module = await actions()
+        const { readHostBlockingRequestsSnapshot } = await import("./global-blocking-requests")
+        await seed("session-a", { forms: [waiting("q-1")] })
+        formReplyError = error
+        formCancelError = error
+
+        // The host read starts before the reply and answers after it.
+        await readHostBlockingRequestsSnapshot(async () => {
+          const sent = action === "replyToForm" ? module.replyToForm("session-a", "q-1", { choice: true }) : module.cancelForm("session-a", "q-1")
+          expect(await rejectionOf(sent)).toBe(error)
+          expect(await indexed("forms")).toEqual([])
+          return hostRead("session-a", { forms: [waiting("q-1")] })()
+        }, () => "/test/project")
+        expect(await indexed("forms")).toEqual([])
+
+        await seed("session-a", { forms: [waiting("q-1"), waiting("q-2")] })
+        expect(await indexed("forms")).toEqual(["q-2"])
+      })
+    }
+  }
+
+  for (const [failure, error] of [
+    ["a missing location", taggedError("LocationNotFoundError")],
+    ["a lost connection", new Error("transport failure")],
+    ["a 404 that names no request", Object.assign(new Error("unexpected status"), { status: 404 })],
+  ] as const) {
+    test(`${failure} settles nothing`, async () => {
+      const module = await actions()
+      await seed("session-a", { forms: [waiting("q-1")], permissions: [asking("p-1")] })
+      formReplyError = error
+      formCancelError = error
+      permissionReplyError = error
+
+      expect(await rejectionOf(module.replyToForm("session-a", "q-1", { choice: true }))).toBe(error)
+      expect(await rejectionOf(module.cancelForm("session-a", "q-1"))).toBe(error)
+      expect(await rejectionOf(module.respondToPermission("session-a", "p-1", "once"))).toBe(error)
+      expect(await rejectionOf(module.dismissPermission("session-a", "p-1"))).toBe(error)
+
+      expect(await indexed("forms")).toEqual(["q-1"])
+      expect(await indexed("permissions")).toEqual(["p-1"])
+    })
+  }
+
+  for (const action of ["respondToPermission", "dismissPermission"] as const) {
+    test(`${action} on a permission that is gone settles it for good`, async () => {
+      const module = await actions()
+      await seed("session-a", { permissions: [asking("p-1")] })
+      permissionReplyError = taggedError("PermissionNotFoundError", 404)
+
+      const sent = action === "respondToPermission" ? module.respondToPermission("session-a", "p-1", "once") : module.dismissPermission("session-a", "p-1")
+      expect(await rejectionOf(sent)).toBe(permissionReplyError)
+      await seed("session-a", { permissions: [asking("p-1"), asking("p-2")] })
+
+      expect(await indexed("permissions")).toEqual(["p-2"])
+    })
+  }
+
+  test("a send leaves an already settled form removed", async () => {
+    const store = createStore({}, { session: [sessionFixture("session-a")], form: { "session-a": [buildForm("q-1", "session-a")] } })
+    const { setActionRefs, dismissOpenFormsForSession } = await import("./session-actions")
+    setActionRefs(createChildStores([["/test/project", store]]), () => "/test/project")
+    formCancelError = taggedError("FormAlreadySettledError", 409)
+
+    await dismissOpenFormsForSession("session-a")
+
+    expect(replyCalls.filter((call) => call.method === "form.cancel")).toHaveLength(1)
+    expect(store.getState().form["session-a"]).toBe(undefined)
+  })
+
+  // SAFETY: the reply reads only the record's id and directory fields.
+  for (const [where, record, expected] of [
+    ["the folder the index names", { id: "session-far" } as Session, "/other/project"],
+    ["its record's own folder", { id: "session-far", directory: "/other/project/wt" } as Session, "/other/project/wt"],
+  ] as const) {
+    test(`a reply to a session the client does not know goes to ${where}`, async () => {
+      const module = await actions()
+      await seed("session-far", {
+        forms: [{ id: "q-far", sessionID: "session-far", title: "Questions" }],
+        permissions: [{ id: "p-far", sessionID: "session-far", action: "bash", resources: ["ls"] }],
+      }, "/other/project")
+      fetchedSessionRecords.set("session-far", record)
+
+      await module.replyToForm("session-far", "q-far", { choice: true })
+      await module.respondToPermission("session-far", "p-far", "once")
+
+      const directoriesOf = (method: string) => replyCalls.filter((call) => call.method === method).map((call) => call.params.directory)
+      expect(directoriesOf("session.get")).toEqual(["/other/project", "/other/project"])
+      expect(directoriesOf("form.reply")).toEqual([expected])
+      expect(directoriesOf("permission.reply")).toEqual([expected])
+    })
+  }
 })

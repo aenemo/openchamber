@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useCallback, useState } from 'react';
 import { Icon } from '@/components/icon/Icon';
 import type { IconName } from '@/components/icon/icons';
 import { toast } from '@/components/ui';
@@ -19,10 +19,12 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { ModelSelector } from '@/components/sections/agents/ModelSelector';
 import { saveFile } from '@/components/chat/message/parts/saveFile';
 import { type I18nKey, type Locale, useI18n } from '@/lib/i18n';
+import { requestOpenCodeTrust } from '@/lib/opencodeTrust';
 import { type WalkthroughExportFormat, walkthroughExportFile } from '@/lib/walkthrough/export';
 import type { WalkthroughView } from '@/lib/walkthrough/model';
 import { cn } from '@/lib/utils';
 import type { WalkthroughReview } from './useWalkthroughReview';
+import { useWalkthroughBlockedText } from './useWalkthroughBlockedText';
 import { MENU_GROUP_LABEL_CLASS, openWalkthroughGuide } from './walkthroughAction';
 
 const OVER_SHEET_POSITIONER_CLASS = 'z-[70]';
@@ -64,7 +66,7 @@ export const WalkthroughLanguagePicker = ({
       </Tooltip>
       <DropdownMenuContent
         align="end"
-        className="max-h-80 w-48 overflow-y-auto"
+        className="max-h-[min(20rem,var(--available-height))] w-48 overflow-y-auto"
         positionerClassName={size === 'mobile' ? OVER_SHEET_POSITIONER_CLASS : undefined}
       >
         <DropdownMenuLabel className={MENU_GROUP_LABEL_CLASS}>
@@ -203,7 +205,7 @@ export const WalkthroughStepMenu = ({
         </TooltipTrigger>
         <TooltipContent side="bottom" sideOffset={6}>{t('walkthrough.toc.jumpAria')}</TooltipContent>
       </Tooltip>
-      <DropdownMenuContent align="end" className="max-h-96 w-72 max-w-[calc(100vw-2rem)] overflow-y-auto">
+      <DropdownMenuContent align="end" className="max-h-[min(24rem,var(--available-height))] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto">
         <DropdownMenuRadioGroup value={review.activeStopId ?? ''} onValueChange={review.handleSelectStop}>
           {view.chapters.map(({ chapter, stops }, index) => (
             <Fragment key={chapter.id}>
@@ -222,6 +224,30 @@ export const WalkthroughStepMenu = ({
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+};
+
+const WalkthroughRegenerateBlockedBanner = ({ blocked, onRetry }: { blocked: NonNullable<WalkthroughReview['regenerateBlocked']>; onRetry: () => void }) => {
+  const { t } = useI18n();
+  const text = useWalkthroughBlockedText(blocked);
+  const handleTrustReview = useCallback(async () => {
+    if (!blocked.directory) return;
+    if (await requestOpenCodeTrust(blocked.directory, { deliberate: true })) onRetry();
+  }, [blocked.directory, onRetry]);
+  return (
+    <div className="flex shrink-0 items-start gap-2 bg-status-warning/10 px-3 py-2">
+      <Icon name="error-warning" className="mt-0.5 size-4 shrink-0 text-status-warning" />
+      <span className="typography-meta min-w-0 text-foreground">
+        <span className="font-semibold">{text.title}</span>
+        {' '}
+        <span className="text-muted-foreground">{text.description}</span>
+      </span>
+      {blocked.reason === 'trust-required' && blocked.directory && (
+        <Button type="button" variant="outline" size="xs" className="ms-auto shrink-0" onClick={() => void handleTrustReview()}>
+          {t('chat.trustPaused.action')}
+        </Button>
+      )}
+    </div>
   );
 };
 
@@ -275,13 +301,15 @@ export const WalkthroughBanners = ({ review, view }: { review: WalkthroughReview
         </div>
       )}
 
+      {review.regenerateBlocked && <WalkthroughRegenerateBlockedBanner blocked={review.regenerateBlocked} onRetry={review.retry} />}
+
       {view?.isStale && !review.isGenerating && (
         <div className="flex shrink-0 items-center gap-2 bg-status-warning/10 px-3 py-2">
           <Icon name="error-warning" className="size-4 shrink-0 text-status-warning" />
           <span className="typography-meta min-w-0 text-foreground">
             {t('walkthrough.stale.banner', { count: view.staleStopCount })}
           </span>
-          <Tooltip>
+          {!review.generateDisabled && <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 type="button"
@@ -295,7 +323,7 @@ export const WalkthroughBanners = ({ review, view }: { review: WalkthroughReview
               </Button>
             </TooltipTrigger>
             <TooltipContent sideOffset={6}>{t('contextTooltips.walkthrough.regenerateStale')}</TooltipContent>
-          </Tooltip>
+          </Tooltip>}
         </div>
       )}
 
@@ -400,12 +428,16 @@ export const WalkthroughOptions = ({
   hasView,
   size = 'default',
   onOpenChanges,
+  allStopsCollapsed,
+  onToggleAllStopsCollapsed,
   onActed,
 }: {
   review: WalkthroughReview;
   hasView: boolean;
   size?: ControlSize;
   onOpenChanges?: () => void;
+  allStopsCollapsed?: boolean;
+  onToggleAllStopsCollapsed?: () => void;
   onActed?: () => void;
 }) => {
   const { t } = useI18n();
@@ -421,6 +453,21 @@ export const WalkthroughOptions = ({
         <WalkthroughLanguagePicker review={review} size={size} className={size === 'mobile' ? undefined : 'w-full'} />
       </div>
       <WalkthroughGenerateButton review={review} hasView={hasView} size={size === 'mobile' ? 'default' : 'sm'} className="w-full" onActed={onActed} />
+      {hasView && onToggleAllStopsCollapsed && (
+        <Button
+          type="button"
+          variant="ghost"
+          size={size === 'mobile' ? 'default' : 'sm'}
+          className="w-full"
+          onClick={() => {
+            onToggleAllStopsCollapsed();
+            onActed?.();
+          }}
+        >
+          <Icon name="expand-up-down" className="size-4" />
+          {allStopsCollapsed ? t('walkthrough.action.expandAllSteps') : t('walkthrough.action.collapseAllSteps')}
+        </Button>
+      )}
       {onOpenChanges && (
         <Button
           type="button"

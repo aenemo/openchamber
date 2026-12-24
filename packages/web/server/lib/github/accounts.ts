@@ -16,7 +16,7 @@ import {
   setGitHubAuthForHost,
 } from './auth.js';
 import { exchangeDeviceCode, startDeviceFlow } from './device-flow.js';
-import { getGhCliToken } from './gh-cli-credential.js';
+import { readGhCliToken } from './gh-cli-credential.js';
 import { findGhCliLogin, readGhCliLogins } from './gh-cli-logins.js';
 import { hasStoredGhLogin, isTrustedGitHubHostOrStored, storedGhLoginUser } from './host-trust.js';
 import { isProviderString, mapAccount, mapUser } from './mappers.js';
@@ -25,6 +25,7 @@ import type { AuthJson, AuthUserInput } from '../source-control/auth-storage.js'
 import type { Octokit } from './contracts.js';
 import type { GitHubProviderOptions } from './provider.js';
 import type { createOctokit as createGitHubOctokit } from './octokit.js';
+import { isGitHubRateLimitError } from './rate-limit.js';
 
 
 const GITHUB_COM = 'github.com';
@@ -67,14 +68,15 @@ interface AccountStatusInput {
 export interface GitHubAccountStatus {
   provider: string;
   instance: string;
-  status: 'connected' | 'disconnected';
+  status: 'connected' | 'disconnected' | 'temporarily-unavailable';
   connected: boolean;
   accounts: ReturnType<typeof mapAccount>[];
+  message?: string;
   user?: ReturnType<typeof mapUser>;
   scope?: string;
   cli?: Omit<CliStatus, 'user'> & { user?: ReturnType<typeof mapUser> };
 }
-interface FailureFields { code?: unknown; status?: unknown; message?: unknown }
+interface FailureFields { kind?: unknown; code?: unknown; status?: unknown; message?: unknown }
 interface DeviceReplyFields {
   error?: AuthJson;
   error_description?: AuthJson;
@@ -85,6 +87,7 @@ interface DeviceReplyFields {
 const hasDeviceReplyFields = (value: unknown): value is DeviceReplyFields => value != null;
 const hasFailureFields = (value: unknown): value is FailureFields => value != null;
 const statusOf = (cause: unknown) => hasFailureFields(cause) ? cause.status : undefined;
+const kindOf = (cause: unknown) => hasFailureFields(cause) ? cause.kind : undefined;
 const hasHostCapture = (value: RegExpExecArray): value is RegExpExecArray & { 1: string } => value[1] !== undefined;
 const requiredMatchHost = (value: RegExpExecArray) => {
   if (!hasHostCapture(value)) throw new TypeError('GitHub CLI account ID is missing a host');
@@ -98,6 +101,12 @@ const requiredEvents = (events: AccountsOptions['events']) => {
   if (!events) throw new TypeError('GitHub account events are unavailable');
   return events;
 };
+
+const ghCliUnanswered = () => Object.assign(new Error('GitHub CLI did not answer'), { kind: 'temporarily-unavailable' });
+
+const hostUnanswered = () => Object.assign(new Error('GitHub host did not answer'), { kind: 'temporarily-unavailable' });
+const hostStatusUnsettled = (status: ReturnType<typeof statusOf>, rateLimited: boolean) =>
+  status === undefined || Number(status) >= 500 || rateLimited;
 
 const hostCliAccount = (host: string, user: AuthUser, current: boolean, usable: boolean): AccountRow & { current: boolean } => ({
   id: `${host}#cli:${user.id}`,
@@ -121,18 +130,45 @@ const guardStorage = <Args extends readonly unknown[], Result>(operation: (...ar
   }
 };
 
+const MAX_EMAIL_UNAVAILABLE_CACHE = 64;
+const EMAIL_UNAVAILABLE_TTL_MS = 15 * 60 * 1000;
+
+const cacheIdentityOf = (octokit: Octokit): string => {
+  const candidate = 'openChamberCacheIdentity' in octokit ? octokit.openChamberCacheIdentity : null;
+  return isProviderString(candidate) ? candidate : '';
+};
+
 export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, timeoutMs }: AccountsOptions) {
   const identityOf = (instance: string) => ({ provider: 'github', instance });
+  const emailsUnavailableFor = new Map<string, number>();
 
   const userSummary = async (octokit: Octokit) => {
     const me = await octokit.rest.users.getAuthenticated();
     const primaryEmail = async (fallback: string | null) => {
+      const cacheKey = cacheIdentityOf(octokit);
+      if (cacheKey) {
+        const expiresAt = emailsUnavailableFor.get(cacheKey);
+        if (expiresAt !== undefined) {
+          if (expiresAt > Date.now()) return fallback;
+          emailsUnavailableFor.delete(cacheKey);
+        }
+      }
       try {
         const emails = await octokit.rest.users.listEmailsForAuthenticatedUser({ per_page: 100 });
         const list: AccountEmail[] = Array.isArray(emails?.data) ? emails.data : [];
         return (list.find((entry) => entry?.primary && entry.verified && entry.email)
           ?? list.find((entry) => entry?.verified && entry.email))?.email ?? null;
-      } catch { return fallback; }
+      } catch (error) {
+        const status = hasFailureFields(error) ? error.status : null;
+        if (cacheKey && (status === 403 || status === 404) && !isGitHubRateLimitError(error)) {
+          if (emailsUnavailableFor.size >= MAX_EMAIL_UNAVAILABLE_CACHE) {
+            const oldest = emailsUnavailableFor.keys().next().value;
+            if (oldest !== undefined) emailsUnavailableFor.delete(oldest);
+          }
+          emailsUnavailableFor.set(cacheKey, Date.now() + EMAIL_UNAVAILABLE_TTL_MS);
+        }
+        return fallback;
+      }
     };
     const profileEmail = me.data.email ?? null;
     const email = profileEmail || await primaryEmail(profileEmail);
@@ -174,7 +210,9 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
     let accounts: AccountRow[] = await getGitHubAuthAccountsForHost(GITHUB_COM);
     const cliDisabled = await isGhCliDisabledForHost(GITHUB_COM);
     const cliActive = await isGhCliActiveForHost(GITHUB_COM);
-    const ghToken = cliDisabled ? null : await getGhCliToken(GITHUB_COM, await getGhCliLoginForHost(GITHUB_COM));
+    const ghAnswer = cliDisabled ? null : await readGhCliToken(GITHUB_COM, await getGhCliLoginForHost(GITHUB_COM));
+    if (cliActive && ghAnswer && !ghAnswer.answered && !ghAnswer.missing) throw ghCliUnanswered();
+    const ghToken = ghAnswer?.token ?? null;
     const ownToken = Boolean(auth?.accessToken);
     const selectedPersisted = accounts.some((account) => account.current);
     let cliUser = null;
@@ -184,6 +222,7 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
         cliUser = await userSummary(await clientFor(ghToken, '', GITHUB_COM));
       } catch (error) {
         cliRejected = statusOf(error) === 401;
+        if (cliActive && hostStatusUnsettled(statusOf(error), isGitHubRateLimitError(error))) throw hostUnanswered();
       }
     }
     if (cliActive && (ghToken === null || cliDisabled || cliRejected)) await setGhCliActiveForHost(GITHUB_COM, false);
@@ -219,6 +258,8 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
         if (!cliCurrent && ownToken) await invalidateStored(GITHUB_COM, hasAuth(auth).accountId);
         return statusBody(GITHUB_COM, { accounts: await getGitHubAuthAccountsForHost(GITHUB_COM), cli: cli() });
       }
+      const storedUser = cliCurrent ? null : auth?.user;
+      if (!storedUser && hostStatusUnsettled(statusOf(error), isGitHubRateLimitError(error))) throw hostUnanswered();
     }
     const merged = user || (ownToken ? hasAuth(auth).user : null);
     return statusBody(GITHUB_COM, {
@@ -240,13 +281,15 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
     let cliUser: AuthUser | null = null;
     let logins: Awaited<ReturnType<typeof readGhCliLogins>> = [];
     if (cliActive && !cliDisabled) {
-      const token = await getGhCliToken(host, cliLogin);
+      const { token, answered, missing } = await readGhCliToken(host, cliLogin);
+      if (!answered && !missing) throw ghCliUnanswered();
       let rejected = false;
       if (token !== null) {
         try {
           cliUser = await userSummary(await clientFor(token, '', host));
         } catch (error) {
           rejected = statusOf(error) === 401;
+          if (!rejected && hostStatusUnsettled(statusOf(error), isGitHubRateLimitError(error))) throw hostUnanswered();
         }
       }
       if (!cliUser && (token === null || rejected)) {
@@ -278,6 +321,7 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
       user = await userSummary(await clientFor(active.accessToken, active.accountId, host));
     } catch (error) {
       rejected = statusOf(error) === 401;
+      if (!rejected && hostStatusUnsettled(statusOf(error), isGitHubRateLimitError(error))) throw hostUnanswered();
     }
     if (!user) {
       if (rejected) await invalidateStored(host, active.accountId);
@@ -292,6 +336,15 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
   };
 
   const status = ({ instance }: Instance) => (instance === GITHUB_COM ? gitHubComStatus() : enterpriseStatus(instance));
+
+  const statusAfterActivation = async (instance: string): Promise<GitHubAccountStatus> => {
+    try {
+      return await status({ instance });
+    } catch (error) {
+      if (kindOf(error) !== 'temporarily-unavailable' || !(error instanceof Error)) throw error;
+      return { provider: 'github', instance, status: 'temporarily-unavailable', connected: false, accounts: [], message: error.message };
+    }
+  };
 
   const announceConnected = async (instance: string, credential: Awaited<ReturnType<typeof setGitHubAuthForHost>>, user: AuthUser) => {
     if (!credential?.credentialId) return;
@@ -383,15 +436,15 @@ export function createGitHubAccounts({ createOctokit, events, fetch: fetchImpl, 
         if (host !== GITHUB_COM && !(await isTrustedGitHubHostOrStored(host))) throw responseError(400, { error: 'Unsupported GitHub instance' });
         if (cli && Number(cli[2]) === 0) {
           await setGhCliActiveForHost(host, true);
-          return status({ instance: host });
+          return statusAfterActivation(host);
         }
         const login = cli ? await findGhCliLogin(host, accountId, { createOctokit: clientFor }) : null;
         if (cli && !login) throw responseError(404, { error: 'GitHub CLI account not found' });
         await setGhCliActiveForHost(host, true, login ? login.selector : undefined);
-        return status({ instance: host });
+        return statusAfterActivation(host);
       }
       if (!(await activateGitHubAuthForHost(instance, accountId))) throw responseError(404, { error: 'GitHub account not found' });
-      return status({ instance });
+      return statusAfterActivation(instance);
     }),
     setCliDisabled: guardStorage(async ({ instance, disabled }: Instance & { disabled: boolean }) => {
       if (instance !== GITHUB_COM && !(await isTrustedGitHubHostOrStored(instance))) throw responseError(400, { error: 'Unsupported GitHub instance' });

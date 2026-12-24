@@ -15,6 +15,7 @@ import type { useComposerColumn } from './useComposerColumn';
 import type { useComposerAutocompleteState } from './useComposerAutocompleteState';
 import React from 'react';
 import { useUIStore } from '@/stores/useUIStore';
+import { carryColumnLevelToAgent } from '../../columnAgentLevel';
 import { cycleThinkingVariant } from '@/lib/cycleThinkingVariant';
 import { isVSCodeRuntime } from '@/lib/desktop';
 import { getCycledPrimaryAgentName } from '../../mobileControlsUtils';
@@ -25,7 +26,7 @@ import { resolveAutocompleteTrigger } from '../../composer/language/triggers';
 import { type ComposerChange } from '../../composer/editor/ComposerEditor';
 import { useComposerHeightLimit } from '../../composer/editor/useComposerHeightLimit';
 import { useAutocompletePosition } from '../../composer/state/useAutocompletePosition';
-import { findShareLink, withoutShareLinkKeys } from '@/lib/received-pages/link';
+import { findShareLink, withoutShareLinkKeys, type FoundShareLink } from '@/lib/received-pages/link';
 import { takeShareLink } from '../../sharePages/received/takeShareLink';
 import { usePlaceholderFitsOneLine } from '../../composer/ui/usePlaceholderFitsOneLine';
 import { MAX_MOBILE_COMPOSER_LINES, MAX_VISIBLE_COMPOSER_LINES, MOBILE_COMPOSER_BOUND_GAP_PX } from './composerInputLimits';
@@ -44,7 +45,7 @@ type Dependencies = {
     largePasteState: Pick<ReturnType<typeof useComposerLargePasteState>, 'largeTextPasteGesture'>;
     sessionScope: Pick<ReturnType<typeof useComposerSessionScope>, 'clearAbortPrompt' | 'isBtwActive' | 'btwSessionId' | 'currentSessionId' | 'abortCurrentOperation' | 'pickSessionAgent' | 'inputMode'>;
     sessionLifecycle: Pick<ReturnType<typeof useComposerSessionLifecycle>, 'handleOpenMobilePanel'>;
-    selection: Pick<ReturnType<typeof useComposerSelection>, 'currentProviderId' | 'currentModelId' | 'agents' | 'currentAgentName' | 'setAgent'>;
+    selection: Pick<ReturnType<typeof useComposerSelection>, 'currentProviderId' | 'currentModelId' | 'agents' | 'currentAgentName' | 'setAgent' | 'pinnedComposerSelection'>;
     language: Pick<ReturnType<typeof useComposerLanguage>, 'pastedSessionIds' | 'linkPastedSessionId' | 'setOpenSharedPageKey'>;
     referenceDrafts: Pick<ReturnType<typeof useComposerReferenceDrafts>, 'receivedPageBases' | 'updateLinkedReferences'>;
 };
@@ -75,7 +76,7 @@ export function useComposerEditorActions({
         pickSessionAgent, inputMode,
     } = sessionScope;
     const { handleOpenMobilePanel } = sessionLifecycle;
-    const { currentProviderId, currentModelId, agents, currentAgentName, setAgent } = selection;
+    const { currentProviderId, currentModelId, agents, currentAgentName, setAgent, pinnedComposerSelection } = selection;
     const { pastedSessionIds, linkPastedSessionId, setOpenSharedPageKey } = language;
     const { receivedPageBases, updateLinkedReferences } = referenceDrafts;
 
@@ -113,8 +114,15 @@ export function useComposerEditorActions({
             pickSessionAgent(currentSessionId, nextAgentName);
         }
 
-        if (!columnPinned) setAgent(nextAgentName);
-    }, [agents, columnPinned, currentAgentName, currentModelId, currentProviderId, currentSessionId, setAgent, pickSessionAgent]);
+        if (!columnPinned) {
+            setAgent(nextAgentName, { pick: true });
+            return;
+        }
+        const pinnedModel = pinnedComposerSelection?.model;
+        if (currentSessionId && pinnedModel) {
+            carryColumnLevelToAgent(currentSessionId, nextAgentName, pinnedModel, pinnedComposerSelection.variant, { fillUnremembered: false });
+        }
+    }, [agents, columnPinned, currentAgentName, currentModelId, currentProviderId, currentSessionId, pinnedComposerSelection, setAgent, pickSessionAgent]);
 
     const dictationHeightHostRef = React.useRef<HTMLDivElement | null>(null);
 
@@ -146,6 +154,7 @@ export function useComposerEditorActions({
         const trigger = resolveAutocompleteTrigger(value, cursorPosition, {
             inputMode,
             mentionsEnabled: !isBtwActive,
+            snippetsEnabled: useUIStore.getState().snippetPickerEnabled,
             inputSource,
             insertedText,
             mentionIsCompleted: (start) => mentionCompletion.isCompleted(start),
@@ -160,6 +169,7 @@ export function useComposerEditorActions({
     const insertTextAtSelection = React.useCallback((
         text: string,
         inputSource: FileMentionAutocompleteInputSource = 'manual',
+        linkEnd?: number,
     ) => {
         if (!text) {
             return;
@@ -176,9 +186,9 @@ export function useComposerEditorActions({
         const { start, end } = editor.getSelection();
         const currentMessage = editor.getValue();
         const nextValue = `${currentMessage.substring(0, start)}${text}${currentMessage.substring(end)}`;
-        const cursorPosition = start + text.length;
+        const cursorPosition = start + (linkEnd ?? text.length);
 
-        editor.insertText(text);
+        editor.insertText(text, { linkEnd });
         updateAutocompleteState(nextValue, cursorPosition, inputSource, text);
     }, [updateAutocompleteState, setMessage, composerText, composerRef]);
 
@@ -219,7 +229,13 @@ export function useComposerEditorActions({
         }, 700);
     }, [suppressNextFileMentionPasteRef, suppressNextFileMentionPasteTimeoutRef]);
 
-    const handleComposerChange = ({ value, selection, changes, fromPaste, insertedText, fromValueProp }: ComposerChange) => {
+    const attachShareLink = React.useCallback((shareLink: FoundShareLink) => {
+        const reference = takeShareLink(shareLink);
+        updateLinkedReferences((current) => withComposerReferences(current, [reference]));
+        setOpenSharedPageKey(composerReferenceKey(reference));
+    }, [setOpenSharedPageKey, updateLinkedReferences]);
+
+    const handleComposerChange = ({ value, settledValue, selection, changes, fromPaste, insertedText, fromValueProp }: ComposerChange) => {
         const pastedSessionId = pastedSessionIds.applyChange({ value, changes, fromPaste, fromValueProp });
         if (pastedSessionId) void linkPastedSessionId(pastedSessionId);
         if (fromValueProp) {
@@ -235,7 +251,7 @@ export function useComposerEditorActions({
         }
         if (shellTriggerNormalizationRef.current) {
             shellTriggerNormalizationRef.current = false;
-            composerText.set(value);
+            composerText.set(settledValue);
             return;
         }
 
@@ -272,15 +288,20 @@ export function useComposerEditorActions({
 
         const shareLink = !fromValueProp && !isBtwActive && inputMode === 'normal' ? findShareLink(value, receivedPageBases) : null;
         if (shareLink && composerRef.current) {
-            const link = withoutShareLinkKeys(shareLink.url);
-            const reference = { ...takeShareLink(shareLink), link };
-            updateLinkedReferences((current) => withComposerReferences(current, [reference]));
-            setOpenSharedPageKey(composerReferenceKey(reference));
+            if (fromPaste && insertedText.includes(shareLink.url)) {
+                const start = selection.start - insertedText.length;
+                const cleaned = withoutShareLinkKeys(insertedText);
+                attachShareLink(findShareLink(insertedText, receivedPageBases) ?? shareLink);
+                composerRef.current.replaceRange(start, selection.start, cleaned, start + cleaned.length);
+                return;
+            }
+            const link = shareLink.url.split('#')[0];
+            attachShareLink({ ...shareLink, pin: undefined });
             composerRef.current.replaceRange(shareLink.start, shareLink.end, link, shareLink.start + link.length);
             return;
         }
 
-        composerText.set(value);
+        composerText.set(settledValue);
         if (fromValueProp) {
             closeAutocomplete();
             return;
@@ -296,7 +317,7 @@ export function useComposerEditorActions({
     }, [clearDropTextSuppression, clearFileMentionPasteSuppression]);
 
     return {
-        handleCycleAgent, insertTextAtSelection, updateAutocompleteState, markFileMentionPasteSuppression,
+        handleCycleAgent, insertTextAtSelection, updateAutocompleteState, markFileMentionPasteSuppression, attachShareLink,
         clearDropTextSuppression, scheduleDropTextSuppressionExpiry, handleCycleThinking,
         handleOpenThinkingPanel, handleComposerChange, updateAutocompleteOverlayPosition, handleAbort,
         autocompleteOverlayPosition, dictationHeightHostRef, dictationContentHeight, dictationHeightLimit,

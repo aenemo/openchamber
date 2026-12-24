@@ -156,7 +156,7 @@ export const resolveIncomingProjectFolders = (
   return incomingFolders;
 };
 
-export const persistProjects = (
+const persistProjects = (
   projects: ProjectEntry[],
   activeProjectId: string | null,
   manualOrder: string[] | undefined,

@@ -1,4 +1,5 @@
 import React from 'react';
+import { PROJECT_KNOWLEDGE_TABS } from '@openchamber/sdk';
 
 import { toast } from '@/components/ui';
 import { Icon } from '@/components/icon/Icon';
@@ -30,33 +31,38 @@ import { memoryDeleteKey, noteDeleteKey, planDeleteKey, usePendingKnowledgeDelet
 import { matchesRankQuery } from '@/lib/search/fuzzySearch';
 import { useSessionKnowledgePins } from './useSessionKnowledgePins';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
+import { lazyWithChunkRecovery } from '@/lib/chunkLoadRecovery';
+import { useKnowledgeNoteRequest } from '@/hooks/useKnowledgeNoteRequest';
 
 const ROW_TOOLTIP_CLASS = 'transition-none data-[starting-style]:opacity-100 data-[starting-style]:scale-100 data-[ending-style]:opacity-100 data-[ending-style]:scale-100';
 
-const PlanView = React.lazy(() => import('@/components/views/PlanView').then((module) => ({ default: module.PlanView })));
+const PlanView = lazyWithChunkRecovery(() => import('@/components/views/PlanView').then((module) => ({ default: module.PlanView })));
 
 interface ProjectNotesTodoPanelProps {
+  executionDirectory?: string;
   projectRef: ProjectRef | null;
   visible?: boolean;
   projectLabel?: string | null;
   canCreateWorktree?: boolean;
   onActionComplete?: () => void;
+  onNavigatedToChat?: () => void;
   onOpenPlan?: (plan: { id: string; title: string; projectRef: ProjectRef }) => void;
   className?: string;
 }
 
-type ProjectContextTab = 'notes' | 'todos' | 'plans' | 'memory';
-
-const TAB_ORDER: ProjectContextTab[] = ['notes', 'todos', 'plans', 'memory'];
+const TAB_ORDER = [...PROJECT_KNOWLEDGE_TABS, 'memory'] as const;
+type ProjectContextTab = (typeof TAB_ORDER)[number];
 
 const SPLIT_MIN_WIDTH = 1040;
 
 export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
   projectRef,
+  executionDirectory = projectRef?.path,
   visible = true,
   projectLabel,
   canCreateWorktree = false,
   onActionComplete,
+  onNavigatedToChat,
   onOpenPlan,
   className,
 }) => {
@@ -68,7 +74,7 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
     (state) => (projectContextId ? state.entries[projectContextId] : undefined) ?? EMPTY_PROJECT_CONTEXT_ENTRY,
   );
   const saveTodos = useProjectContextStore((state) => state.saveTodos);
-  const { pinnedNoteIds, pinnedPlanIds, togglePin: toggleSessionPin } = useSessionKnowledgePins();
+  const { pinnedNoteIds, pinnedPlanIds, togglePin: toggleSessionPin } = useSessionKnowledgePins(projectRef);
 
   const memoryEnabled = useUIStore((state) => (
     state.agentMemoryFeatureAvailable && state.agentMemoryToolEnabled
@@ -214,7 +220,7 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
     [globalMemory, globalViewedAt, projectMemory, projectViewedAt],
   );
 
-  const send = useProjectTodoSend({ projectRef, canCreateWorktree, onActionComplete });
+  const send = useProjectTodoSend({ directory: executionDirectory, canCreateWorktree, onActionComplete });
 
   React.useEffect(() => {
     if (!projectRef || !visible) {
@@ -224,7 +230,13 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
   }, [projectRef, visible]);
 
   const reportedErrorRef = React.useRef<string | null>(null);
+  const reportedSharedPlansErrorRef = React.useRef<string | null>(null);
   React.useEffect(() => {
+    const sharedPlansError = contextEntry.sharedPlansError;
+    if (sharedPlansError && reportedSharedPlansErrorRef.current !== sharedPlansError) {
+      toast.error(t('rightSidebar.contextNotesTodo.toast.loadSharedPlansFailed'), { description: sharedPlansError });
+    }
+    reportedSharedPlansErrorRef.current = sharedPlansError;
     if (!contextEntry.error) {
       reportedErrorRef.current = null;
       return;
@@ -236,7 +248,7 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
     if (!contextEntry.loaded) {
       toast.error(t('rightSidebar.contextNotesTodo.toast.loadNotesFailed'));
     }
-  }, [contextEntry.error, contextEntry.loaded, t]);
+  }, [contextEntry.error, contextEntry.loaded, contextEntry.sharedPlansError, t]);
 
   const listShown = openEntry === null || openEntry.section !== activeTab;
   React.useLayoutEffect(() => {
@@ -260,6 +272,13 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
   React.useEffect(() => {
     setOpenEntry((current) => (current && current.section !== activeTab ? null : current));
   }, [activeTab]);
+
+  const heldNoteIds = React.useMemo(() => new Set(contextEntry.notes.map((note) => note.id)), [contextEntry.notes]);
+  const openRequestedNote = React.useCallback((noteId: string) => {
+    closeSearch();
+    openEntryIn('notes', noteId);
+  }, [closeSearch, openEntryIn]);
+  useKnowledgeNoteRequest({ projectRef, visible, notesShown: activeTab === 'notes', heldNoteIds, openNote: openRequestedNote });
 
   const planRequest = useUIStore((state) => state.projectKnowledgePlanRequest);
   React.useEffect(() => {
@@ -490,6 +509,7 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
             openNoteId={openIdIn('notes')}
             onOpenNote={openNote}
             split={split}
+            onNavigatedToChat={onNavigatedToChat}
           />
         ) : null}
 
@@ -544,7 +564,7 @@ export const ProjectNotesTodoPanel: React.FC<ProjectNotesTodoPanelProps> = ({
           }
         }}
         target={send.pendingSendTarget?.kind ?? 'session'}
-        projectDirectory={projectRef.path}
+        projectDirectory={executionDirectory ?? projectRef.path}
         submitting={send.isSubmitting}
         onConfirm={send.confirmSend}
       />

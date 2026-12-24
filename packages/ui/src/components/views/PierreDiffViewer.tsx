@@ -13,6 +13,7 @@ import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { useWorkerPool } from '@/contexts/DiffWorkerProvider';
 import { ensurePierreThemeRegistered, getResolvedShikiTheme } from '@/lib/shiki/appThemeRegistry';
 import { DIFFS_HIGHLIGHTER } from '@/lib/shiki/diffsHighlighter';
+import { MAX_HIGHLIGHTED_LINE_LENGTH } from '@/components/chat/markdown/highlightsEngine';
 import { getDefaultTheme } from '@/lib/theme/themes';
 
 import { useDeviceInfo } from '@/lib/device';
@@ -85,10 +86,12 @@ const PierreDiffViewerBody: React.FC<
   fileDiff: incomingFileDiff,
   language,
   fileName,
+  commentLabel,
   commentOrigin,
   renderSideBySide,
   wrapLines,
   layout = 'fill',
+  suspended,
   enableComments = true,
   hunkActions,
   onExpandContextRequest,
@@ -124,6 +127,7 @@ const PierreDiffViewerBody: React.FC<
   const diffInstanceRef = useRef<PierreFileDiff<DiffAnnotation> | null>(null);
   const sharedVirtualizerRef = useRef<SharedVirtualizer | null>(null);
   const instanceVirtualizerRef = useRef<Virtualizer | null>(null);
+  const pendingCodeScrollRef = useRef<number | null>(null);
 
   const {
     selection,
@@ -135,6 +139,7 @@ const PierreDiffViewerBody: React.FC<
     deleteDraft,
     fileDrafts,
     review,
+    reviewUnavailable,
     reviewItems,
     reviewField,
     excerptOf,
@@ -153,6 +158,7 @@ const PierreDiffViewerBody: React.FC<
     modified,
     incomingFileDiff,
     fileName,
+    commentLabel,
     language,
     commentOrigin,
     enableComments,
@@ -204,6 +210,7 @@ const PierreDiffViewerBody: React.FC<
   const fileDiff = useDiffSwapAfterHighlight(incomingFileDiff, workerPool);
 
   const scrollToLine = useDiffScrollToLine({
+    pendingCodeScrollRef,
     fileDiff,
     diffInstanceRef,
     diffContainerRef,
@@ -238,10 +245,10 @@ const PierreDiffViewerBody: React.FC<
     diffStyle: renderSideBySide ? 'split' : 'unified',
     diffIndicators: 'none',
     hunkSeparators: 'line-info-basic',
-    lineDiffType: 'none',
+    lineDiffType: 'word-line',
     maxLineDiffLength: isLargeContent ? 0 : 1000,
-    maxLineLengthForHighlighting: isLargeContent ? 1 : 1000,
-    tokenizeMaxLineLength: isLargeContent ? 1 : 1000,
+    maxLineLengthForHighlighting: isLargeContent ? 1 : MAX_HIGHLIGHTED_LINE_LENGTH,
+    tokenizeMaxLineLength: isLargeContent ? 1 : MAX_HIGHLIGHTED_LINE_LENGTH,
     collapsedContextThreshold: 0,
     expansionLineCount: 20,
     overflow: wrapLines ? 'wrap' : 'scroll',
@@ -275,6 +282,8 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useDiffInstance({
+    suspended,
+    pendingCodeScrollRef,
     diffRootRef,
     diffContainerRef,
     diffInstanceRef,
@@ -301,6 +310,7 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useShadowRootPass({
+    suspended,
     diffContainerRef,
     forceUpdate,
     applyFindHighlights,
@@ -312,6 +322,7 @@ const PierreDiffViewerBody: React.FC<
   });
 
   useContextExpansion({
+    suspended,
     diffContainerRef,
     diffInstanceRef,
     requestTrailingExpansionRef,
@@ -334,7 +345,7 @@ const PierreDiffViewerBody: React.FC<
       editingDraftId={editingDraftId}
       commentText={commentText}
       onTextChange={setCommentText}
-      fileLabel={fileName ?? ''}
+      fileLabel={commentLabel ?? fileName ?? ''}
       onSave={handleSaveComment}
       onCancel={handleCancelComment}
       review={review}
@@ -372,6 +383,9 @@ const PierreDiffViewerBody: React.FC<
             </div>
           </ScrollableOverlay>
           {commentOverlays}
+          {reviewUnavailable ? (
+            <p className="px-3 py-1.5 typography-meta text-[var(--status-warning)]">{t('review.threadsUnavailable')}</p>
+          ) : null}
           {hunkActionPortals}
         </div>
       </div>
@@ -384,6 +398,9 @@ const PierreDiffViewerBody: React.FC<
       <div ref={diffContainerRef} className="w-full" />
     </div>
     <DiffStickyScrollbar containerRef={diffContainerRef} />
+    {reviewUnavailable ? (
+      <p className="px-3 py-1.5 typography-meta text-[var(--status-warning)]">{t('review.threadsUnavailable')}</p>
+    ) : null}
     {commentOverlays}
     {hunkActionPortals}
   </div>

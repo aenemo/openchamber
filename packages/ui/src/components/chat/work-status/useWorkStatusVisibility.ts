@@ -14,7 +14,7 @@ export const WORK_STATUS_PANEL_WIDTH = 300;
 
 const WORK_STATUS_MIN_CHAT_WIDTH = 560;
 
-const WORK_STATUS_PANEL_GUTTER = 8 + 16;
+const WORK_STATUS_PANEL_GUTTER = 4 + 6;
 
 export const WORK_STATUS_COLUMN_WIDTH = WORK_STATUS_PANEL_WIDTH + WORK_STATUS_PANEL_GUTTER;
 
@@ -70,7 +70,7 @@ export const useWorkStatusVisibility = ({ isMobile, isVSCode }: Options): Result
     React.useCallback(
       (state) => {
         const panel = directoryKey ? state.contextPanelByDirectory[directoryKey] : undefined;
-        if (!panel?.expanded) return false;
+        if (!panel || state.expandedContextZone !== 'right') return false;
         const tab = isZoneShown(panel, state.contextSurfaceZones, 'right')
           ? resolveZoneActiveTab(panel, state.contextSurfaceZones, 'right')
           : null;

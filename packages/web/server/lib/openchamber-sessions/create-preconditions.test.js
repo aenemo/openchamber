@@ -146,11 +146,14 @@ describe('session creation preconditions', () => {
     expect(f.delivered).toEqual([]);
   });
 
-  it('dispatches an explicit model and agent while the plugins have not activated', async () => {
+  it('reports why an explicit model could not be verified when the plugins have not activated', async () => {
     const f = fixture();
     f.sdk.model.list.mockRejectedValue({ _tag: 'ServiceUnavailableError', service: 'plugin', message: 'Location plugins did not finish activating' });
-    await f.service.create({ directory, agent: 'build', model: 'example/build-model', variant: 'high', prompt: request.prompt });
-    expect(f.delivered).toMatchObject([{ agent: 'build', model: bound }]);
+    await expect(f.service.create({ directory, agent: 'build', model: 'example/build-model', variant: 'high', prompt: request.prompt })).rejects.toMatchObject({
+      statusCode: 503, message: 'Session selection is not ready: Location plugins did not finish activating',
+    });
+    expect(f.records.size).toBe(0);
+    expect(f.delivered).toEqual([]);
   });
 
   it('answers 503 for an explicit agent missing from the partial list the plugins left when they did not activate', async () => {
@@ -219,6 +222,16 @@ describe('session creation preconditions', () => {
     expect(f.createWorktree).not.toHaveBeenCalled();
   });
 
+  it('waits for setup to expose the requested model in an existing checkout', async () => {
+    let setupFinished = false;
+    const f = fixture({ waitForActiveWorktreeBootstrap: async () => { setupFinished = true; } });
+    f.sdk.model.list.mockImplementation(async () => ({
+      data: setupFinished ? [{ ...bound, modelID: bound.id, variants: [{ id: 'high' }] }] : [],
+    }));
+    await f.service.create({ directory, agent: 'build', model: 'example/build-model', variant: 'high', prompt: request.prompt });
+    expect(f.delivered).toMatchObject([{ agent: 'build', model: bound }]);
+  });
+
   it('checks the real bootstrap record at the checkout root for a subdirectory retry', async () => {
     const subdirectory = `${directory}/ai`;
     const states = new Map([[directory, { status: 'failed', phase: 'git-ready', error: 'Setup failed' }]]);
@@ -263,15 +276,80 @@ describe('session creation preconditions', () => {
     expect(f.delivered).toMatchObject([{ location: { directory: `${directory}/ai` } }]);
   });
 
-  it('does not depend on discovery when both model and agent are explicit', async () => {
+  it('does not need agent or config discovery for a verified model and explicit agent', async () => {
     const f = fixture();
     f.sdk.agent.list.mockRejectedValue(new Error('unavailable'));
     f.sdk.config.get.mockRejectedValue(new Error('unavailable'));
-    f.sdk.model.list.mockRejectedValue(new Error('unavailable'));
     await f.service.create({ ...request, agent: 'build', model: 'example/build-model', variant: 'high' });
     expect(f.delivered).toMatchObject([{ agent: 'build', model: bound }]);
-    // The existing explicit-choice validation still runs once in the source directory.
-    expect(f.sdk.agent.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an untrusted folder with 403 before creating a worktree or calling OpenCode', async () => {
+    const f = fixture({
+      isOpenCodeDirectoryTrusted: vi.fn(async () => false),
+    });
+    await expect(f.service.create({ directory, prompt: request.prompt })).rejects.toMatchObject({
+      statusCode: 403,
+      message: `OpenCode is paused for ${directory}: its configuration runs plugins or commands the user has not trusted. Ask the user to open the folder in OpenChamber and trust it.`,
+    });
+    await expect(f.service.create(request)).rejects.toMatchObject({
+      statusCode: 403,
+      message: 'OpenCode is paused for /fixture/project: its configuration runs plugins or commands the user has not trusted. Ask the user to open the folder in OpenChamber and trust it.',
+    });
+    expect(f.createWorktree).not.toHaveBeenCalled();
+    expect(f.sdk.plugin.list).not.toHaveBeenCalled();
+    expect(f.records.size).toBe(0);
+  });
+
+  it('refuses a newly created worktree whose checkout is untrusted with 403 and partial worktree details', async () => {
+    const f = fixture({
+      isOpenCodeDirectoryTrusted: vi.fn(async (target) => target === '/fixture/project'),
+    });
+    await expect(f.service.create(request)).rejects.toMatchObject({
+      statusCode: 403,
+      partial: true,
+      partialAction: 'worktree-created',
+      directory,
+      message: `OpenCode is paused for ${directory}: its configuration runs plugins or commands the user has not trusted. Ask the user to open the folder in OpenChamber and trust it.`,
+    });
+    expect(f.createWorktree).toHaveBeenCalledTimes(1);
+    expect(f.sdk.plugin.list).not.toHaveBeenCalled();
+    expect(f.records.size).toBe(0);
+  });
+
+  it('surfaces a 403 trust refusal from the fetch guard instead of reporting unfinished plugin activation', async () => {
+    const f = fixture();
+    const opencode = createOpenCodeClient({ baseUrl: 'http://opencode.test', directory });
+    const fetch = vi.fn(async () => Response.json(
+      { code: 'opencode_trust_required', directory, error: 'OpenCode is paused' },
+      { status: 403 },
+    ));
+    vi.stubGlobal('fetch', fetch);
+    f.sdk.plugin.list.mockImplementationOnce((...args) => opencode.plugin.list(...args));
+    try {
+      await expect(f.service.create({ directory, prompt: request.prompt })).rejects.toMatchObject({
+        statusCode: 403,
+        message: `OpenCode is paused for ${directory}: its configuration runs plugins or commands the user has not trusted. Ask the user to open the folder in OpenChamber and trust it.`,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(f.sdk.agent.list).not.toHaveBeenCalled();
+    expect(f.records.size).toBe(0);
+  });
+
+  it('refuses send and fork in an untrusted folder with 403 before touching OpenCode', async () => {
+    const f = fixture({
+      isOpenCodeDirectoryTrusted: vi.fn(async () => false),
+    });
+    const expected = {
+      statusCode: 403,
+      message: `OpenCode is paused for ${directory}: its configuration runs plugins or commands the user has not trusted. Ask the user to open the folder in OpenChamber and trust it.`,
+    };
+    await expect(f.service.send('ses_1', { directory, prompt: 'continue' })).rejects.toMatchObject(expected);
+    await expect(f.service.fork('ses_1', { directory, prompt: 'branch' })).rejects.toMatchObject(expected);
+    expect(f.sdk.plugin.list).not.toHaveBeenCalled();
+    expect(f.sdk.session.prompt).not.toHaveBeenCalled();
   });
 });
 

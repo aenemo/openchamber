@@ -1,4 +1,6 @@
+import { parseShellCommand } from './parseShellCommand';
 import React from 'react';
+import { captureDraftGuard } from '@/lib/settings/draft-guard';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -8,9 +10,10 @@ import {
   useMcpConfigStore,
   envRecordToArray,
   MCP_PROTOCOLS,
-  MCP_CODEMODE_CHOICES,
   codemodeChoiceOf,
+  poolChoiceOf,
   type McpCodemodeChoice,
+  type McpPoolChoice,
   type McpDraft,
   type McpProtocol,
   type McpScope,
@@ -28,11 +31,13 @@ import { useMcpSavedOAuthReconnect } from '@/hooks/useMcpSavedOAuthReconnect';
 import { StatusBadge } from './McpRuntimeStatusBadge';
 import { MCP_DRAFT_OAUTH_UNSET, normalizeMcpServerName, readCarriedOAuth, type McpOAuthCarried } from './mcpDraft';
 import { useIntegrationPolicyState } from '@/components/sections/shared/useIntegrationPolicyBlock';
-import { useSettingsDirectory } from '@/hooks/useSettingsDirectory';
+import { hasSettingsCheckout, useSettingsDirectory } from '@/hooks/useSettingsDirectory';
+import { nodeIdOfLocation } from '@/lib/locations/location';
 import { cn } from '@/lib/utils';
 import { SettingsPageLayout } from '@/components/sections/shared/SettingsPageLayout';
 import { SettingsBackButton } from '@/components/sections/shared/SettingsCards';
 import { McpGrid } from './McpGrid';
+import { McpAdvancedSharingFields } from './McpAdvancedSharingFields';
 import { SettingsLegacyFormatNote } from '@/components/sections/shared/SettingsLegacyFormatNote';
 import {
   useAutosave,
@@ -66,9 +71,9 @@ import {
 } from '@/components/ui/select';
 import { Icon } from "@/components/icon/Icon";
 import { SortableTabsStrip, type SortableTabsStripItem } from '@/components/ui/sortable-tabs-strip';
-import { useI18n } from '@/lib/i18n';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import type { McpServerStatus } from '@/lib/opencode/model';
-import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
+import { CommandTextarea } from './McpCommandTextarea';
 
 const msField = (value: number | undefined): string =>
   value === undefined ? '' : String(value);
@@ -87,12 +92,6 @@ const MCP_PROTOCOL_LABEL_KEYS = {
   '2026-07-28': 'settings.mcp.page.advanced.protocolOption.revision20260728',
 } as const satisfies Record<McpProtocol, string>;
 
-const MCP_CODEMODE_LABEL_KEYS = {
-  default: 'settings.mcp.page.advanced.codemodeOption.default',
-  on: 'settings.mcp.page.advanced.codemodeOption.on',
-  off: 'settings.mcp.page.advanced.codemodeOption.off',
-} as const satisfies Record<McpCodemodeChoice, string>;
-
 const isAbsoluteHttpUrl = (value: string): boolean => {
   try {
     const parsed = new URL(value);
@@ -102,120 +101,8 @@ const isAbsoluteHttpUrl = (value: string): boolean => {
   }
 };
 
-const readMcpStatusName = (server: McpServerStatus | undefined): string | undefined => server?.status.status;
-
 const readMcpStatusError = (server: McpServerStatus | undefined): string | undefined =>
   server?.status.status === 'failed' || server?.status.status === 'needs_auth' ? server.status.error : undefined;
-
-interface CommandTextareaProps {
-  value: string[];
-  onChange: (v: string[]) => void;
-  preview: (count: number) => string;
-  onDetectUrl?: (url: string) => void;
-}
-
-function parseShellCommand(raw: string): string[] {
-  const args: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
-    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
-    if ((ch === ' ' || ch === '\t') && !inSingle && !inDouble) {
-      if (current) { args.push(current); current = ''; }
-      continue;
-    }
-    current += ch;
-  }
-  if (current) args.push(current);
-  return args;
-}
-
-const CommandTextarea: React.FC<CommandTextareaProps> = ({
-  value,
-  onChange,
-  preview,
-  onDetectUrl,
-}) => {
-  const [text, setText] = React.useState(() => value.join('\n'));
-
-  const prevValueRef = React.useRef(value);
-  React.useEffect(() => {
-    if (JSON.stringify(prevValueRef.current) !== JSON.stringify(value)) {
-      prevValueRef.current = value;
-      setText(value.join('\n'));
-    }
-  }, [value]);
-
-  const commit = (raw: string) => {
-    const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-    if (onDetectUrl && lines.length === 1 && /^https?:\/\/\S+$/i.test(lines[0].trim())) {
-      onDetectUrl(lines[0].trim());
-      return;
-    }
-    onChange(lines);
-  };
-
-  const handlePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const raw = event.clipboardData.getData('text');
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.includes('\n') || !/\s/.test(trimmed)) return;
-    const target = event.currentTarget;
-    if (target.selectionStart !== 0 || target.selectionEnd !== target.value.length) return;
-    event.preventDefault();
-    const lines = parseShellCommand(trimmed);
-    setText(lines.join('\n'));
-    onChange(lines);
-  };
-
-  return (
-    <div className="space-y-2" data-bwignore="true" data-1p-ignore="true" data-lpignore="true">
-      <Textarea
-        onPaste={handlePaste}
-        value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          commit(e.target.value);
-        }}
-        onBlur={() => {
-          const cleaned = text
-            .split('\n')
-            .map((l) => l.trimEnd())
-            .join('\n');
-          setText(cleaned);
-          commit(cleaned);
-        }}
-        placeholder={
-          'npx\n-y\n@modelcontextprotocol/server-postgres\npostgresql://user:pass@host/db'
-        }
-        rows={Math.max(4, value.length + 1)}
-        className="font-mono typography-meta min-h-[80px]"
-        spellCheck={false}
-      />
-
-      {value.length > 0 && (
-        <details className="group">
-          <summary className="typography-micro text-muted-foreground cursor-pointer select-none hover:text-foreground">
-            {preview(value.length)}
-          </summary>
-          <ScrollableOverlay outerClassName="overlay-scrollbar-wrapper--no-gutter mt-1 rounded-md bg-[var(--surface-elevated)]" fillContainer={false} className="px-3 py-2">
-            <code className="typography-micro text-foreground/80 whitespace-pre">
-              {value.map((a, i) => (
-                <span key={i} className="block">
-                  <span className="text-muted-foreground select-none me-2">[{i}]</span>
-                  {a}
-                </span>
-              ))}
-            </code>
-          </ScrollableOverlay>
-        </details>
-      )}
-    </div>
-  );
-};
 
 interface EnvEntry { key: string; value: string; }
 
@@ -438,7 +325,7 @@ const shouldShowFullStatusCard = (status: string | undefined): boolean =>
 
 const getStatusDescription = (
   status: string | undefined,
-  t: (key: string, params?: Record<string, unknown>) => string,
+  t: (key: I18nKey) => string,
   error?: string
 ): string => {
   switch (status) {
@@ -466,10 +353,6 @@ const buildMcpRuntimeActionKey = (name: string | null, directory?: string | null
 
 export const McpPage: React.FC = () => {
   const { t } = useI18n();
-  const tUnsafe = React.useCallback(
-    (key: string, params?: Record<string, unknown>) => t(key as never, params as never),
-    [t]
-  );
   const {
     selectedMcpName,
     mcpDraft,
@@ -514,6 +397,7 @@ export const McpPage: React.FC = () => {
   const [draftScope, setDraftScope] = React.useState<McpScope>('user');
   const [mcpType, setMcpType] = React.useState<'local' | 'remote'>('local');
   const [command, setCommand] = React.useState<string[]>([]);
+  const [cwd, setCwd] = React.useState('');
   const [url, setUrl] = React.useState('');
   const [envEntries, setEnvEntries] = React.useState<Array<{ key: string; value: string }>>([]);
   const [headerEntries, setHeaderEntries] = React.useState<Array<{ key: string; value: string }>>([]);
@@ -521,7 +405,8 @@ export const McpPage: React.FC = () => {
   const [timeoutCatalog, setTimeoutCatalog] = React.useState('');
   const [timeoutExecution, setTimeoutExecution] = React.useState('');
   const [codemode, setCodemode] = React.useState<McpCodemodeChoice>('default');
-  const [protocol, setProtocol] = React.useState<McpProtocol>('legacy');
+  const [pool, setPool] = React.useState<McpPoolChoice>('default');
+  const [protocol, setProtocol] = React.useState<McpProtocol>('auto');
   const [oauthAuthServerMetadataUrl, setOauthAuthServerMetadataUrl] = React.useState('');
   const [carriedOAuth, setCarriedOAuth] = React.useState<McpOAuthCarried>(MCP_DRAFT_OAUTH_UNSET);
   const [enabled, setEnabled] = React.useState(true);
@@ -541,13 +426,14 @@ export const McpPage: React.FC = () => {
   );
 
   const savedRef = React.useRef<{
-    mcpType: 'local' | 'remote'; command: string[]; url: string;
+    mcpType: 'local' | 'remote'; command: string[]; cwd: string; url: string;
     envEntries: Array<{ key: string; value: string }>;
     headerEntries: Array<{ key: string; value: string }>;
     timeoutStartup: string;
     timeoutCatalog: string;
     timeoutExecution: string;
     codemode: McpCodemodeChoice;
+    pool: McpPoolChoice;
     protocol: McpProtocol;
     oauthAuthServerMetadataUrl: string;
     enabled: boolean;
@@ -558,8 +444,8 @@ export const McpPage: React.FC = () => {
   selectionRef.current = selectionKey;
   const hydratedSelectionRef = React.useRef<string | null>(null);
   const currentForm = {
-    mcpType, command, url, envEntries, headerEntries, timeoutStartup, timeoutCatalog,
-    timeoutExecution, codemode, protocol,
+    mcpType, command, cwd: mcpType === 'local' ? cwd : '', url, envEntries, headerEntries, timeoutStartup, timeoutCatalog,
+    timeoutExecution, codemode, pool, protocol,
     oauthAuthServerMetadataUrl: mcpType === 'remote' ? oauthAuthServerMetadataUrl : '', enabled,
   };
   const currentFormRef = React.useRef(currentForm);
@@ -593,6 +479,7 @@ export const McpPage: React.FC = () => {
       scope: draftScope,
       type: mcpType,
       command,
+      cwd,
       url,
       environment: envEntries,
       headers: headerEntries,
@@ -600,6 +487,7 @@ export const McpPage: React.FC = () => {
       timeoutCatalog,
       timeoutExecution,
       codemode,
+      pool,
       disabled: !enabled,
       protocol,
       oauthAuthServerMetadataUrl,
@@ -611,6 +499,7 @@ export const McpPage: React.FC = () => {
     // SAFETY: the importer only ever reports one of the two transports.
     setMcpType(next.type as 'local' | 'remote');
     setCommand(next.command ?? []);
+    setCwd(next.cwd ?? '');
     setUrl(next.url ?? '');
     setEnvEntries(next.environment ?? []);
     setHeaderEntries(next.headers ?? []);
@@ -618,8 +507,9 @@ export const McpPage: React.FC = () => {
     setTimeoutCatalog(next.timeoutCatalog ?? '');
     setTimeoutExecution(next.timeoutExecution ?? '');
     setCodemode(next.codemode ?? 'default');
+    setPool(next.pool ?? 'default');
     setEnabled(next.disabled !== true);
-    setProtocol(next.protocol ?? 'legacy');
+    setProtocol(next.protocol ?? 'auto');
     setOauthAuthServerMetadataUrl(next.oauthAuthServerMetadataUrl ?? '');
 
     setShowImportDialog(false);
@@ -633,6 +523,7 @@ export const McpPage: React.FC = () => {
     draftScope,
     mcpType,
     command,
+    cwd,
     url,
     envEntries,
     headerEntries,
@@ -642,6 +533,7 @@ export const McpPage: React.FC = () => {
     timeoutCatalog,
     timeoutExecution,
     codemode,
+    pool,
     enabled,
     isNewServer,
     t,
@@ -654,6 +546,7 @@ export const McpPage: React.FC = () => {
       setDraftScope(mcpDraft.scope || 'user');
       setMcpType(mcpDraft.type);
       setCommand(mcpDraft.command);
+      setCwd(mcpDraft.cwd ?? '');
       setUrl(mcpDraft.url);
       setEnvEntries(mcpDraft.environment);
       setHeaderEntries(mcpDraft.headers);
@@ -661,6 +554,7 @@ export const McpPage: React.FC = () => {
       setTimeoutCatalog(mcpDraft.timeoutCatalog);
       setTimeoutExecution(mcpDraft.timeoutExecution);
       setCodemode(mcpDraft.codemode);
+      setPool(mcpDraft.pool ?? 'default');
       setProtocol(mcpDraft.protocol);
       setOauthAuthServerMetadataUrl(mcpDraft.oauthAuthServerMetadataUrl);
       setCarriedOAuth({
@@ -674,7 +568,7 @@ export const McpPage: React.FC = () => {
       setEnabled(!mcpDraft.disabled);
       setIsAdvancedRemoteOptionsOpen(false);
       savedRef.current = {
-        mcpType: mcpDraft.type, command: mcpDraft.command,
+        mcpType: mcpDraft.type, command: mcpDraft.command, cwd: mcpDraft.type === 'local' ? (mcpDraft.cwd ?? '') : '',
         url: mcpDraft.url,
         envEntries: mcpDraft.environment,
         headerEntries: mcpDraft.headers,
@@ -682,6 +576,7 @@ export const McpPage: React.FC = () => {
         timeoutCatalog: mcpDraft.timeoutCatalog,
         timeoutExecution: mcpDraft.timeoutExecution,
         codemode: mcpDraft.codemode,
+        pool: mcpDraft.pool ?? 'default',
         protocol: mcpDraft.protocol,
         oauthAuthServerMetadataUrl: mcpDraft.oauthAuthServerMetadataUrl,
         enabled: !mcpDraft.disabled,
@@ -696,12 +591,14 @@ export const McpPage: React.FC = () => {
       const headersArr = envRecordToArray(remoteServer?.headers);
       const serverType = selectedServer.type;
       const cmd = serverType === 'local' ? (selectedServer.command ?? []) : [];
+      const nextCwd = serverType === 'local' ? (selectedServer.cwd ?? '') : '';
       const u = remoteServer?.url ?? '';
       const nextStartup = msField(selectedServer.timeout?.startup);
       const nextCatalog = msField(selectedServer.timeout?.catalog);
       const nextExecution = msField(selectedServer.timeout?.execution);
       const nextCodemode = codemodeChoiceOf(selectedServer.codemode);
-      const nextProtocol = selectedServer.protocol ?? 'legacy';
+      const nextPool = poolChoiceOf(selectedServer.pool);
+      const nextProtocol = selectedServer.protocol ?? 'auto';
       const nextCarriedOAuth = readCarriedOAuth(remoteServer?.oauth);
       const nextAuthServerMetadataUrl = remoteServer && remoteServer.oauth
         ? remoteServer.oauth.auth_server_metadata_url ?? ''
@@ -714,6 +611,7 @@ export const McpPage: React.FC = () => {
 
       setMcpType(serverType);
       setCommand(cmd);
+      setCwd(nextCwd);
       setUrl(u);
       setEnvEntries(envArr);
       setHeaderEntries(headersArr);
@@ -721,6 +619,7 @@ export const McpPage: React.FC = () => {
       setTimeoutCatalog(nextCatalog);
       setTimeoutExecution(nextExecution);
       setCodemode(nextCodemode);
+      setPool(nextPool);
       setProtocol(nextProtocol);
       setOauthAuthServerMetadataUrl(nextAuthServerMetadataUrl);
       setEnabled(nextEnabled);
@@ -728,6 +627,7 @@ export const McpPage: React.FC = () => {
       savedRef.current = {
         mcpType: serverType,
         command: cmd,
+        cwd: nextCwd,
         url: u,
         envEntries: envArr,
         headerEntries: headersArr,
@@ -735,6 +635,7 @@ export const McpPage: React.FC = () => {
         timeoutCatalog: nextCatalog,
         timeoutExecution: nextExecution,
         codemode: nextCodemode,
+        pool: nextPool,
         protocol: nextProtocol,
         oauthAuthServerMetadataUrl: nextAuthServerMetadataUrl,
         enabled: nextEnabled,
@@ -761,9 +662,12 @@ export const McpPage: React.FC = () => {
     if (execution) parts.push(t('settings.mcp.page.advanced.summary.execution', { value: execution }));
     if (codemode === 'on') parts.push(t('settings.mcp.page.advanced.summary.codemodeOn'));
     if (codemode === 'off') parts.push(t('settings.mcp.page.advanced.summary.codemodeOff'));
-    if (protocol !== 'legacy') parts.push(t(MCP_PROTOCOL_LABEL_KEYS[protocol]));
+    if (pool === 'on') parts.push(t('settings.mcp.page.advanced.summary.poolOn'));
+    if (pool === 'off') parts.push(t('settings.mcp.page.advanced.summary.poolOff'));
+    if (mcpType === 'local' && cwd.trim()) parts.push(cwd.trim());
+    if (protocol !== 'auto') parts.push(t(MCP_PROTOCOL_LABEL_KEYS[protocol]));
     return parts.join(' · ');
-  }, [codemode, headerEntries.length, mcpType, protocol, t, timeoutCatalog, timeoutExecution, timeoutStartup]);
+  }, [codemode, cwd, headerEntries.length, mcpType, pool, protocol, t, timeoutCatalog, timeoutExecution, timeoutStartup]);
 
   const connectionKindTabs = React.useMemo<SortableTabsStripItem[]>(() => [
     {
@@ -799,6 +703,7 @@ export const McpPage: React.FC = () => {
     scope: draftScope,
     type: mcpType,
     command,
+    cwd: mcpType === 'local' ? cwd : '',
     url,
     environment: envEntries,
     headers: headerEntries,
@@ -809,6 +714,7 @@ export const McpPage: React.FC = () => {
     timeoutCatalog,
     timeoutExecution,
     codemode,
+    pool,
     disabled: !enabled,
   });
 
@@ -816,15 +722,15 @@ export const McpPage: React.FC = () => {
     const saved = savedRef.current;
     if (isNewServer || !saved || !selectedMcpName) return AUTOSAVE_UNCHANGED;
     if (JSON.stringify(saved) === JSON.stringify({
-      mcpType, command, url, envEntries, headerEntries, timeoutStartup, timeoutCatalog,
-      timeoutExecution, codemode, protocol,
+      mcpType, command, cwd: mcpType === 'local' ? cwd : '', url, envEntries, headerEntries, timeoutStartup, timeoutCatalog,
+      timeoutExecution, codemode, pool, protocol,
       oauthAuthServerMetadataUrl: mcpType === 'remote' ? oauthAuthServerMetadataUrl : '', enabled,
     })) return AUTOSAVE_UNCHANGED;
 
-    if (mcpType === 'local' && command.filter(Boolean).length === 0) {
+    if (!nodeIdOfLocation(currentDirectory) && mcpType === 'local' && command.filter(Boolean).length === 0) {
       return autosaveFailed(t('settings.mcp.page.toast.localCommandRequired'));
     }
-    if (mcpType === 'remote' && !url.trim()) {
+    if (!nodeIdOfLocation(currentDirectory) && mcpType === 'remote' && !url.trim()) {
       return autosaveFailed(t('settings.mcp.page.toast.remoteUrlRequired'));
     }
     if (mcpType === 'remote' && authServerMetadataUrlError) {
@@ -836,8 +742,8 @@ export const McpPage: React.FC = () => {
     if (selectionRef.current !== selectionKey) return AUTOSAVE_SAVED;
 
     savedRef.current = {
-      mcpType, command, url, envEntries, headerEntries,
-      timeoutStartup, timeoutCatalog, timeoutExecution, codemode, protocol,
+      mcpType, command, cwd: mcpType === 'local' ? cwd : '', url, envEntries, headerEntries,
+      timeoutStartup, timeoutCatalog, timeoutExecution, codemode, pool, protocol,
       oauthAuthServerMetadataUrl: mcpType === 'remote' ? oauthAuthServerMetadataUrl : '',
       enabled,
     };
@@ -868,11 +774,14 @@ export const McpPage: React.FC = () => {
     }
 
     setIsCreating(true);
+    const { runtimeActive, draftActive } = captureDraftGuard(mcpDraft, () => useMcpConfigStore.getState().mcpDraft);
     try {
       const result = await createMcp(buildDraft(name), currentDirectory);
+      if (!draftActive()) return;
       setMcpDraft(null);
       setSelectedMcp(name);
       await refreshStatus({ directory: currentDirectory, silent: true });
+      if (!runtimeActive()) return;
       if (result.reloadFailed) {
         toast.warning(result.message || t('settings.mcp.page.toast.serverCreatedReloadFailed'), {
           description: result.warning || t('settings.mcp.page.toast.retryRefreshHint'),
@@ -881,6 +790,7 @@ export const McpPage: React.FC = () => {
         toast.success(result.message || t('settings.mcp.page.toast.serverCreatedReloading'));
       }
     } catch (err) {
+      if (!runtimeActive()) return;
       toast.error(err instanceof Error ? err.message : t('settings.mcp.page.toast.unexpectedError'));
     } finally {
       setIsCreating(false);
@@ -910,7 +820,7 @@ export const McpPage: React.FC = () => {
   };
 
   const runtimeStatus = selectedMcpName ? mcpStatus[selectedMcpName] : undefined;
-  const runtimeStatusName = readMcpStatusName(runtimeStatus);
+  const runtimeStatusName = runtimeStatus?.status.status;
   const blocked = selectedMcpName ? isBlocked(`mcp:${selectedMcpName}`) : false;
   // external: #5934 Connected MCP transports can still require OAuth tool authorization.
   const oauthConfigured = selectedServer?.type === 'remote' && selectedServer.oauth !== false;
@@ -948,7 +858,7 @@ export const McpPage: React.FC = () => {
     skipReconnect();
     setIsConnecting(true);
     try {
-      const isConnected = readMcpStatusName(mcpStatus[selectedMcpName]) === 'connected';
+      const isConnected = mcpStatus[selectedMcpName]?.status.status === 'connected';
       if (isConnected) {
         await disconnectMcp(selectedMcpName, currentDirectory);
         toast.success(t('settings.mcp.page.toast.disconnected'));
@@ -956,7 +866,7 @@ export const McpPage: React.FC = () => {
         await connectMcp(selectedMcpName, currentDirectory);
         await refreshStatus({ directory: currentDirectory, silent: true });
         const nextStatus = useMcpStore.getState().getStatusForDirectory(currentDirectory)[selectedMcpName];
-        const nextStatusName = readMcpStatusName(nextStatus);
+        const nextStatusName = nextStatus?.status.status;
         if (nextStatusName === 'connected') {
           toast.success(t('settings.mcp.page.toast.connected'));
         } else if (nextStatusName === 'needs_auth') {
@@ -1014,7 +924,7 @@ export const McpPage: React.FC = () => {
     setIsTestingConnection(true);
     try {
       const result = await testConnectionMcp(selectedMcpName, currentDirectory);
-      const nextStatusName = readMcpStatusName(result.status);
+      const nextStatusName = result.status?.status.status;
 
       if (result.warning) {
         toast.warning(result.warning);
@@ -1054,7 +964,7 @@ export const McpPage: React.FC = () => {
     && effectiveStatusName !== 'blocked';
   const signInAgainRun = signInAgain?.server === selectedMcpName ? signInAgain.run : 0;
 
-  const runtimeDescription = getStatusDescription(effectiveStatusName, tUnsafe, effectiveStatusError);
+  const runtimeDescription = getStatusDescription(effectiveStatusName, t, effectiveStatusError);
   const getStatusLabel = (status: string) => {
     switch (status) {
       case 'connected':
@@ -1245,7 +1155,7 @@ export const McpPage: React.FC = () => {
                           <span>{t('settings.mcp.page.scope.everywhere')}</span>
                         </div>
                       </SelectItem>
-                      <SelectItem value="project">
+                      <SelectItem value="project" disabled={!hasSettingsCheckout(currentDirectory)}>
                         <div className="flex items-center gap-2">
                           <Icon name="folder" className="h-3.5 w-3.5" />
                           <span>{t('settings.mcp.page.scope.thisProject')}</span>
@@ -1427,39 +1337,16 @@ export const McpPage: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="flex flex-col gap-2 @xl:flex-row @xl:items-center @xl:gap-8">
-                      <div className="flex min-w-0 flex-row items-center gap-1 @xl:w-56 shrink-0">
-                        <span className={SETTINGS_FIELD_LABEL_CLASS}>{t('settings.mcp.page.advanced.codemode')}</span>
-                        <SettingsInfoHint>
-                          {t('settings.mcp.page.advanced.codemodeHint')}
-                          {' '}
-                          {t('settings.mcp.page.advanced.codemodeDefaultHint')}
-                        </SettingsInfoHint>
-                      </div>
-                      <Select
-                        value={codemode}
-                        onValueChange={(value) => {
-                          const next = MCP_CODEMODE_CHOICES.find((option) => option === value);
-                          if (!next) return;
-                          setCodemode(next);
-                          requestSave();
-                        }}
-                      >
-                        <SelectTrigger
-                          className="!h-7 w-fit max-w-[16rem] px-2"
-                          aria-label={t('settings.mcp.page.advanced.codemode')}
-                        >
-                          <span className="truncate">{t(MCP_CODEMODE_LABEL_KEYS[codemode])}</span>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {MCP_CODEMODE_CHOICES.map((option) => (
-                            <SelectItem key={option} value={option}>
-                              {t(MCP_CODEMODE_LABEL_KEYS[option])}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
+                    <McpAdvancedSharingFields
+                      mcpType={mcpType}
+                      codemode={codemode}
+                      onCodemodeChange={setCodemode}
+                      pool={pool}
+                      onPoolChange={setPool}
+                      cwd={cwd}
+                      onCwdChange={setCwd}
+                      onCommit={requestSave}
+                    />
 
                     {mcpType === 'remote' && (
                     <div>
@@ -1528,6 +1415,7 @@ export const McpPage: React.FC = () => {
               </Collapsible>
         </SettingsSection>
 
+        {mcpType === 'local' && (
         <SettingsSection
           title={t('settings.mcp.page.env.title')}
           description={t('settings.mcp.page.env.description')}
@@ -1572,8 +1460,9 @@ export const McpPage: React.FC = () => {
               />
             )}
         </SettingsSection>
+        )}
 
-        <div className="flex items-center gap-2 pb-8">
+        <div className="flex items-center gap-2 border-t border-border/40 pt-5 pb-8">
           {isNewServer && (
             <>
               <Button

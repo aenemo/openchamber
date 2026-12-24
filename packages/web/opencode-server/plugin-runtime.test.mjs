@@ -35,8 +35,9 @@ const noTypeScriptTransform = (() => {
 // The child inherits this process's environment, so with Electron's executable
 // as `process.execPath` and `ELECTRON_RUN_AS_NODE=1` set, the same test runs on
 // the Node the desktop app actually uses.
-const runFixture = (pluginEntry) => {
-  const result = spawnSync(process.execPath, [fixture, loader, pluginEntry], { encoding: 'utf8', env: process.env });
+// `local` imports the entry the way OpenCode's loader imports a local plugin.
+const runFixture = (pluginEntry, mode = 'direct') => {
+  const result = spawnSync(process.execPath, [fixture, loader, pluginEntry, mode], { encoding: 'utf8', env: process.env });
   return { status: result.status, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 };
 
@@ -62,8 +63,8 @@ const withRoot = (prefix, run) => {
   }
 };
 
-const assertLoads = (entry, expected) => {
-  const outcome = runFixture(entry);
+const assertLoads = (entry, expected, mode) => {
+  const outcome = runFixture(entry, mode);
   assert.equal(outcome.status, 0, `fixture failed:\n${outcome.stderr}`);
   assert.equal(JSON.parse(outcome.stdout).marker, expected);
 };
@@ -83,6 +84,78 @@ test('a TypeScript plugin entry resolves an extensionless relative import', () =
     const entry = installPlugin(root, 'opencode-relative', 'index.ts', "export { marker } from './nested';\n");
     writeFileSync(path.join(path.dirname(entry), 'nested.ts'), 'export const marker: string = "loaded through an extensionless import";\n');
     assertLoads(entry, 'loaded through an extensionless import');
+  });
+});
+
+test('a TypeScript plugin resolves a .js import to its .ts sibling', () => {
+  withRoot('oc-plugin-js-specifier-', (root) => {
+    const entry = installPlugin(root, 'opencode-js-specifier', 'index.ts', "export { marker } from './v1.js';\n");
+    writeFileSync(path.join(path.dirname(entry), 'v1.ts'), 'export const marker: string = "loaded through a .js specifier";\n');
+    assertLoads(entry, 'loaded through a .js specifier');
+  });
+});
+
+// A plugin installed as a symlink to its source checkout imports its own modules
+// two levels deep, through a `.js` suffix and without an extension.
+test('a symlinked plugin resolves its own TypeScript imports', () => {
+  withRoot('oc-plugin-symlinked-', (root) => {
+    const entry = writePackage(path.join(root, 'checkout', 'opencode-symlinked'), 'opencode-symlinked', 'module', 'index.ts', "export { marker } from './v1.js';\n");
+    const source = path.dirname(entry);
+    writeFileSync(path.join(source, 'v1.ts'), "import { part } from './shared';\nexport const marker: string = `loaded from a symlinked plugin ${part}`;\n");
+    writeFileSync(path.join(source, 'shared.ts'), 'export const part: string = "and its extensionless import";\n');
+    mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    const link = path.join(root, 'plugins', 'opencode-symlinked.ts');
+    symlinkSync(entry, link);
+    assertLoads(link, 'loaded from a symlinked plugin and its extensionless import', 'local');
+  });
+});
+
+// In a checkout Bun 1.4.4 tries .mts, .ts, .mjs, .js, .cjs, .json, so a source
+// file wins over the build output beside it.
+test("a symlinked plugin picks the sibling and index in Bun's checkout order", () => {
+  withRoot('oc-plugin-symlinked-order-', (root) => {
+    const entry = writePackage(
+      path.join(root, 'checkout', 'opencode-symlinked-order'),
+      'opencode-symlinked-order',
+      'module',
+      'index.ts',
+      "import { part as sibling } from './helper';\nimport { part as index } from './lib';\nexport const marker: string = `${sibling} ${index}`;\n",
+    );
+    const dir = path.dirname(entry);
+    writeFileSync(path.join(dir, 'helper.ts'), 'export const part: string = "helper.ts";\n');
+    writeFileSync(path.join(dir, 'helper.mjs'), 'export const part = "helper.mjs";\n');
+    mkdirSync(path.join(dir, 'lib'));
+    writeFileSync(path.join(dir, 'lib', 'index.mjs'), 'export const part = "lib/index.mjs";\n');
+    writeFileSync(path.join(dir, 'lib', 'index.mts'), 'export const part: string = "lib/index.mts";\n');
+    mkdirSync(path.join(root, 'plugins'), { recursive: true });
+    const link = path.join(root, 'plugins', 'opencode-symlinked-order.ts');
+    symlinkSync(entry, link);
+    assertLoads(link, 'helper.ts lib/index.mts', 'local');
+  });
+});
+
+// The fallback is for plugin modules only: any other TypeScript file the server
+// imports keeps Node's resolution and its error.
+test('a TypeScript import outside the plugin load path keeps Node resolution', () => {
+  withRoot('oc-plugin-unrelated-', (root) => {
+    const entry = writePackage(path.join(root, 'checkout', 'unrelated'), 'unrelated', 'module', 'index.ts', "export { marker } from './v1.js';\n");
+    writeFileSync(path.join(path.dirname(entry), 'v1.ts'), 'export const marker: string = "resolved by the fallback";\n');
+    const outcome = runFixture(entry);
+    assert.notEqual(outcome.status, 0, `fixture loaded:\n${outcome.stdout}`);
+    assert.match(outcome.stderr, /ERR_MODULE_NOT_FOUND/);
+    assert.match(outcome.stderr, /v1\.js/);
+  });
+});
+
+// path.resolve drops a trailing slash, so `./v1.js/` must not be read as `./v1.js`.
+test('a directory import with a .js name never loads a .ts sibling', () => {
+  withRoot('oc-plugin-js-directory-', (root) => {
+    const entry = installPlugin(root, 'opencode-js-directory', 'index.ts', "export { marker } from './v1.js/';\n");
+    writeFileSync(path.join(path.dirname(entry), 'v1.ts'), 'console.log("imported v1.ts");\nexport const marker: string = "v1.ts";\n');
+    const outcome = runFixture(entry);
+    assert.notEqual(outcome.status, 0, `fixture loaded:\n${outcome.stdout}`);
+    assert.doesNotMatch(outcome.stdout, /imported v1\.ts/);
+    assert.match(outcome.stderr, /ERR_MODULE_NOT_FOUND|ERR_UNSUPPORTED_DIR_IMPORT/);
   });
 });
 
@@ -200,5 +273,134 @@ test('a local TypeScript plugin outside node_modules keeps its package format', 
   withRoot('oc-plugin-local-cjs-', (root) => {
     const entry = writePackage(path.join(root, 'local-plugin'), 'local-plugin', 'commonjs', 'index.ts', 'const marker: string = "loaded from a local CommonJS TypeScript plugin";\nexports.marker = marker;\n');
     assertLoads(entry, 'loaded from a local CommonJS TypeScript plugin');
+  });
+});
+
+// Provider plugins installed under node_modules (and their transitive deps like
+// @opencode/ai) carry their own nested copy of `effect`. Redirecting `effect`
+// and `effect/*` to the server's copies keeps Schema and Effect instance identity
+// identical across the plugin/server boundary.
+test('an installed plugin under node_modules shares the host effect modules over its nested copy', () => {
+  withRoot('oc-plugin-effect-shared-', (root) => {
+    const pluginDir = path.join(root, 'node_modules', 'opencode-provider');
+    const nestedEffectDir = path.join(pluginDir, 'node_modules', 'effect');
+    mkdirSync(nestedEffectDir, { recursive: true });
+    writeFileSync(
+      path.join(nestedEffectDir, 'package.json'),
+      JSON.stringify({
+        name: 'effect',
+        version: '4.1.0',
+        type: 'module',
+        exports: {
+          '.': './index.js',
+          './Schema': './schema.js',
+          './Effect': './effect.js',
+          './http': './http.js',
+          './http/HttpClient': './http-client.js',
+          './ai': './ai.js',
+        },
+      }),
+    );
+    writeFileSync(path.join(nestedEffectDir, 'index.js'), 'export const Schema = { nested: true }; export const Effect = { nested: true };\n');
+    writeFileSync(path.join(nestedEffectDir, 'schema.js'), 'export const nested = true;\n');
+    writeFileSync(path.join(nestedEffectDir, 'effect.js'), 'export const nested = true;\n');
+    writeFileSync(path.join(nestedEffectDir, 'http.js'), 'export const HttpClient = { nested: true };\n');
+    writeFileSync(path.join(nestedEffectDir, 'http-client.js'), 'export const nested = true;\n');
+    writeFileSync(path.join(nestedEffectDir, 'ai.js'), 'export const LanguageModel = { nested: true };\n');
+
+    const entry = installPlugin(
+      root,
+      'opencode-provider',
+      'index.mjs',
+      [
+        "import { Effect, Schema } from 'effect';",
+        "import * as SchemaSub from 'effect/Schema';",
+        "import * as EffectSub from 'effect/Effect';",
+        "import { HttpClient } from 'effect/http';",
+        "import * as HttpClientSub from 'effect/http/HttpClient';",
+        "import { LanguageModel } from 'effect/ai';",
+        'const Payload = Schema.Struct({ content: Schema.String });',
+        'export const check = (host) => {',
+        '  const decoded = host.effect.Schema.decodeUnknownSync(host.effect.Schema.fromJsonString(Payload))(\'{"content":"ok"}\');',
+        '  return JSON.stringify({',
+        '    sameSchema: Schema === host.effect.Schema,',
+        '    sameSchemaSub: SchemaSub.String === host.effect.Schema.String,',
+        '    sameEffectTry: EffectSub.try === host.effect.Effect.try && EffectSub.catch === host.effect.Effect.catch,',
+        '    sameEffectRoot: Effect === host.effect.Effect,',
+        '    sameHttpClient: HttpClient === host.http.HttpClient && HttpClientSub.get === host.http.HttpClient.get,',
+        '    sameAi: LanguageModel === host.ai.LanguageModel,',
+        '    isSchema: host.effect.Schema.isSchema(Payload),',
+        '    decoded: decoded.content,',
+        '  });',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    assertLoads(
+      entry,
+      JSON.stringify({
+        sameSchema: true,
+        sameSchemaSub: true,
+        sameEffectTry: true,
+        sameEffectRoot: true,
+        sameHttpClient: true,
+        sameAi: true,
+        isSchema: true,
+        decoded: 'ok',
+      }),
+    );
+  });
+});
+
+test('a CommonJS require of effect from a plugin under node_modules receives the host copy', () => {
+  withRoot('oc-plugin-effect-cjs-', (root) => {
+    const entry = installPlugin(
+      root,
+      'opencode-provider-cjs',
+      'index.cjs',
+      [
+        "const effect = require('effect');",
+        "const schema = require('effect/Schema');",
+        'exports.check = (host) => String(effect.Schema === host.effect.Schema && schema.String === host.effect.Schema.String);',
+        '',
+      ].join('\n'),
+      'commonjs',
+    );
+    assertLoads(entry, 'true');
+  });
+});
+
+test('a local plugin loaded through prepareSource resolves effect to the host copy', () => {
+  withRoot('oc-plugin-effect-local-', (root) => {
+    const entry = writePackage(
+      path.join(root, 'plugins', 'local-effect'),
+      'local-effect',
+      'module',
+      'index.mjs',
+      [
+        "import { Schema } from 'effect';",
+        "import * as EffectSub from 'effect/Effect';",
+        'export const check = (host) => String(Schema === host.effect.Schema && EffectSub.try === host.effect.Effect.try);',
+        '',
+      ].join('\n'),
+    );
+    assertLoads(entry, 'true', 'local');
+  });
+});
+
+test('a non-plugin file outside node_modules keeps its own local effect resolution', () => {
+  withRoot('oc-plugin-effect-outside-', (root) => {
+    const nestedEffectDir = path.join(root, 'outside', 'node_modules', 'effect');
+    mkdirSync(nestedEffectDir, { recursive: true });
+    writeFileSync(path.join(nestedEffectDir, 'package.json'), JSON.stringify({ name: 'effect', version: '4.1.0', type: 'module', exports: { '.': './index.js' } }));
+    writeFileSync(path.join(nestedEffectDir, 'index.js'), 'export const marker = "local-copy";\n');
+    const entry = writePackage(
+      path.join(root, 'outside'),
+      'outside',
+      'module',
+      'index.mjs',
+      "import { marker } from 'effect';\nexport { marker };\n",
+    );
+    assertLoads(entry, 'local-copy');
   });
 });

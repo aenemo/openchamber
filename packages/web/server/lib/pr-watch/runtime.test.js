@@ -1,10 +1,12 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { trackedItemKey } from '../tracked-items/items.js';
-import { changesBetween, createPrWatchRuntime, parsePullRequestUrl, PR_WATCH_SOURCE, registerPrWatchRoutes } from './runtime.js';
+import { changesBetween, createPrWatchRuntime, parsePullRequestUrl, PR_WATCH_SOURCE } from './runtime.js';
+import { registerPrWatchRoutes } from './routes.js';
 
 const SESSION = 'ses_agent';
 const DIRECTORY = '/repo';
@@ -47,6 +49,35 @@ const makeDataDir = async () => {
   return directory;
 };
 
+const GIT_IDENTITY = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false'];
+const git = (cwd, ...args) => execFileSync('git', [...GIT_IDENTITY, ...args], { cwd, stdio: 'ignore' });
+
+/**
+ * A clone of a fork (me/app) of acme/app with `feature` checked out, a remote left from checking out
+ * someone's pull request, and a linked worktree on `fix`.
+ */
+const createCheckouts = async () => {
+  // git answers real paths; macOS's temporary folder sits behind a symlink.
+  const root = await fs.realpath(await makeDataDir());
+  const project = path.join(root, 'app');
+  const worktree = path.join(root, 'app-fix');
+  git(root, 'init', '-q', '-b', 'feature', project);
+  git(project, 'commit', '-q', '--allow-empty', '-m', 'init');
+  git(project, 'remote', 'add', 'origin', 'git@github.com:me/app.git');
+  git(project, 'remote', 'add', 'upstream', 'https://github.com/acme/app.git');
+  git(project, 'remote', 'add', 'pr-someone', 'https://github.com/someone/app.git');
+  git(project, 'worktree', 'add', '-q', '-b', 'fix', worktree);
+  // From a folder below the checkout's top, git answers the common directory as a relative path.
+  const projectFolder = path.join(project, 'src');
+  await fs.mkdir(projectFolder);
+  const nested = path.join(project, 'vendor');
+  git(root, 'init', '-q', nested);
+  return { project, projectFolder, nested, worktree };
+};
+
+/** Branch status reads the project's GitHub pull requests through `remote`; null when it has no ready context. */
+const readsThrough = (remote) => async () => (remote ? { remote, sshUrl: null } : null);
+
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 const pull = (extra = {}) => ({
@@ -59,7 +90,7 @@ const removal = (id, offset, reason) => ({ id, createdAt: new Date(ARM_AT + offs
 /** OpenCode's session routes the runtime uses, with a log of what it admitted. */
 const createOpenCode = () => {
   const signal = createSignal();
-  const state = { active: {}, admitted: [], seen: new Set() };
+  const state = { active: {}, admitted: [], seen: new Map() };
   const fetchImpl = vi.fn(async (url, init = {}) => {
     const { pathname } = new URL(url);
     if (pathname === '/api/session/active') return json({ data: state.active });
@@ -67,11 +98,18 @@ const createOpenCode = () => {
     const match = pathname.match(/^\/api\/session\/([^/]+)\/synthetic$/);
     if (!match) return json({ error: 'not found' }, 404);
     const body = JSON.parse(init.body);
-    if (state.seen.has(body.id)) return json({ error: 'conflict' }, 409);
-    state.seen.add(body.id);
-    state.admitted.push({ sessionID: decodeURIComponent(match[1]), ...body });
+    const sessionID = decodeURIComponent(match[1]);
+    const existing = state.seen.get(body.id);
+    if (existing) {
+      if (existing.sessionID !== sessionID || existing.type !== 'synthetic') {
+        return json({ _tag: 'ConflictError', message: `Synthetic input ID conflicts with an existing durable record: ${body.id}`, resource: body.id }, 409);
+      }
+      return json({ data: { id: body.id, sessionID, type: 'synthetic' } });
+    }
+    state.seen.set(body.id, { sessionID, type: 'synthetic' });
+    state.admitted.push({ sessionID, ...body });
     signal.notify();
-    return json({ data: { id: body.id } });
+    return json({ data: { id: body.id, sessionID, type: 'synthetic' } });
   });
   return { state, fetchImpl, until: signal.until };
 };
@@ -95,7 +133,7 @@ const createTracked = (read = async () => ({ status: 'ok', pulls: [pull()] })) =
   };
 };
 
-const createRuntime = async ({ dataDir, openCode = createOpenCode(), cleanupOnMerge = false, archived = false, isSessionArchived = async () => archived, now } = {}) => {
+const createRuntime = async ({ dataDir, openCode = createOpenCode(), cleanupOnMerge = false, projects = [], readArchiveState = async () => 'active', now, cleanupGraceMs = 0, routeWake } = {}) => {
   let eventHandler = () => {};
   const broadcasts = [];
   const signal = createSignal();
@@ -104,12 +142,14 @@ const createRuntime = async ({ dataDir, openCode = createOpenCode(), cleanupOnMe
     getOpenCodeAuthHeaders: () => ({}),
     broadcastUiEvent: (event) => { broadcasts.push(event); signal.notify(); },
     dataDir: dataDir ?? await makeDataDir(),
-    readCleanupOnMerge: async () => cleanupOnMerge,
-    isSessionArchived,
+    readSettings: async () => ({ mergedWorktreeCleanupEnabled: cleanupOnMerge, projects: projects.map((project) => ({ path: project })) }),
+    readArchiveState,
     fetchImpl: openCode.fetchImpl,
     now,
     quietMs: 0,
+    cleanupGraceMs,
     retryDelayMs: () => 5,
+    routeWake,
   });
   runtimes.push(runtime);
   runtime.start({
@@ -211,6 +251,99 @@ describe('createPrWatchRuntime', () => {
     });
     expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
     expect(tracked.interest.size).toBe(0);
+  });
+
+  it('tells the session when the pull request could not be read for 30 minutes, and ends the wait', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let clock = ARM_AT;
+    const minutes = async (count) => {
+      for (let minute = 0; minute < count; minute += 1) {
+        clock += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+    };
+    const { tracked, readers, move } = createTracked();
+    const { runtime, openCode } = await createRuntime({ now: () => clock });
+    runtime.attach({ trackedItems: tracked, readers });
+    await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
+
+    await minutes(20);
+    move(pull(), clock);
+    await minutes(29);
+    expect(runtime.snapshot().watches.map((watch) => watch.status)).toEqual(['pending']);
+
+    await minutes(1);
+    expect(await openCode.until(() => openCode.state.admitted.length === 1)).toBe(true);
+    expect(openCode.state.admitted[0]).toMatchObject({
+      description: 'Pull request #7: OpenChamber could not read it for 30 minutes',
+      metadata: { source: PR_WATCH_SOURCE, events: ['unreadable'] },
+    });
+    expect(openCode.state.admitted[0].text).toContain('Check it yourself');
+    expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
+    expect(tracked.interest.size).toBe(0);
+  });
+
+  it('counts the 30 minutes again after the computer slept, so a long sleep alone ends nothing', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    let clock = ARM_AT;
+    const tick = async (wallMinutes) => {
+      clock += wallMinutes * 60_000;
+      await vi.advanceTimersByTimeAsync(60_000);
+    };
+    const { tracked, readers } = createTracked();
+    const { runtime, openCode } = await createRuntime({ now: () => clock });
+    runtime.attach({ trackedItems: tracked, readers });
+    await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
+
+    await tick(120);
+    for (let minute = 0; minute < 29; minute += 1) await tick(1);
+    expect(runtime.snapshot().watches.map((watch) => watch.status)).toEqual(['pending']);
+    await tick(1);
+    expect(await openCode.until(() => openCode.state.admitted.length === 1)).toBe(true);
+    expect(openCode.state.admitted[0].metadata.events).toEqual(['unreadable']);
+  });
+
+  it('counts the 30 minutes without a read from a restart, not from when the wait began', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const dataDir = await makeDataDir();
+    const openCode = createOpenCode();
+    const one = await createRuntime({ dataDir, openCode, now: () => ARM_AT });
+    const first = createTracked();
+    one.runtime.attach({ trackedItems: first.tracked, readers: first.readers });
+    await one.runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
+    one.runtime.stop();
+    await one.runtime.flush();
+
+    let clock = ARM_AT + 3 * 60 * 60_000;
+    const { tracked, readers } = createTracked();
+    const { runtime } = await createRuntime({ dataDir, openCode, now: () => clock });
+    runtime.attach({ trackedItems: tracked, readers });
+    await runtime.load();
+    for (let minute = 0; minute < 29; minute += 1) {
+      clock += 60_000;
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(runtime.snapshot().watches.map((watch) => watch.status)).toEqual(['pending']);
+    clock += 60_000;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await openCode.until(() => openCode.state.admitted.length === 1)).toBe(true);
+    expect(openCode.state.admitted[0].metadata.events).toEqual(['unreadable']);
+  });
+
+  it('hands a wake that routeWake takes to it instead of the session, and ends the watch', async () => {
+    const { tracked, readers, move } = createTracked();
+    const routed = [];
+    const routeWake = async (sessionID, wake) => {
+      routed.push({ sessionID, wake });
+      return true;
+    };
+    const { runtime, openCode, until } = await createRuntime({ routeWake });
+    runtime.attach({ trackedItems: tracked, readers });
+    await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
+    move(pull({ checks: { state: 'success' } }));
+    expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
+    expect(routed).toEqual([{ sessionID: SESSION, wake: expect.objectContaining({ metadata: expect.objectContaining({ url: URL_7, events: ['checks-passed'] }) }) }]);
+    expect(openCode.state.admitted).toEqual([]);
   });
 
   it('wakes once for a queue removal even when the enqueue was missed and the head stayed green', async () => {
@@ -521,16 +654,90 @@ describe('createPrWatchRuntime', () => {
     expect(openCode.state.admitted[0]).toMatchObject({ delivery: 'steer', resume: true });
   });
 
-  it('ends quietly on a merge when the merged worktree is about to be archived', async () => {
+  describe('a merge the cleanup may archive', () => {
+    const GRACE_MS = 60_000;
+    const mergeInCleanupWorktree = async ({ archived, unreadable = 0, registered = 'project' }) => {
+      const checkouts = await createCheckouts();
+      const { worktree } = checkouts;
+      const { tracked, readers, move } = createTracked();
+      let clock = ARM_AT;
+      const state = { archived: false, unreadable };
+      const { runtime, openCode, emit, until: untilEvent } = await createRuntime({
+        cleanupOnMerge: true, projects: [checkouts[registered]], now: () => clock, cleanupGraceMs: GRACE_MS,
+        readArchiveState: async () => {
+          if (state.unreadable === 0) return state.archived ? 'archived' : 'active';
+          state.unreadable -= 1;
+          return 'unknown';
+        },
+      });
+      runtime.attach({ trackedItems: tracked, readers, readProviderRemote: readsThrough('origin') });
+      await runtime.watch({ sessionID: SESSION, directory: worktree, url: URL_7 });
+
+      move(pull({ state: 'merged', head: 'fix', headRepository: 'me/app', checks: null }));
+      expect(await untilEvent(() => runtime.snapshot().watches[0]?.status === 'waking')).toBe(true);
+      // An idle session before the cleanup had its chance still waits.
+      emit({ type: 'session.status', properties: { sessionID: SESSION, status: { type: 'idle' } } });
+      await runtime.flush();
+      expect(openCode.state.admitted).toEqual([]);
+
+      state.archived = archived;
+      clock += GRACE_MS;
+      emit({ type: 'session.status', properties: { sessionID: SESSION, status: { type: 'idle' } } });
+      expect(await untilEvent(() => runtime.snapshot().watches.length === 0)).toBe(true);
+      await runtime.flush();
+      return openCode.state.admitted.map((message) => message.metadata.events);
+    };
+
+    it('ends quietly when the cleanup archives the session', async () => {
+      expect(await mergeInCleanupWorktree({ archived: true })).toEqual([]);
+    });
+
+    it('wakes once when the session stays active, since the cleanup deferred or skipped the archive', async () => {
+      expect(await mergeInCleanupWorktree({ archived: false })).toEqual([['merged']]);
+    });
+
+    it('waits for the archive state through a failed read, then ends quietly when the cleanup archived the session', async () => {
+      expect(await mergeInCleanupWorktree({ archived: true, unreadable: 2 })).toEqual([]);
+    });
+
+    it('waits too when the project is a folder of the repository', async () => {
+      expect(await mergeInCleanupWorktree({ archived: true, registered: 'projectFolder' })).toEqual([]);
+    });
+  });
+
+  it('wakes on a merge when nothing will archive the session', async () => {
+    // The setting is on, but DIRECTORY is the project's own checkout, which the UI cleanup never archives.
     const { tracked, readers, move } = createTracked();
-    const { runtime, openCode, until } = await createRuntime({ cleanupOnMerge: true, now: () => ARM_AT });
+    const { runtime, openCode, until } = await createRuntime({ cleanupOnMerge: true });
     runtime.attach({ trackedItems: tracked, readers });
     await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
 
-    move(pull({ state: 'merged', checks: null, latestQueueRemoval: removal('terminal-removal', 10_000) }));
+    move(pull({ state: 'merged', checks: null }));
     expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
     await runtime.flush();
-    expect(openCode.state.admitted).toEqual([]);
+    expect(openCode.state.admitted.map((message) => message.metadata.events)).toEqual([['merged']]);
+  });
+
+  it.each([
+    ['a folder of the project\'s own checkout, on the merged branch', 'projectFolder', 'feature', 'me/app', ['project']],
+    ['a worktree on another branch', 'worktree', 'other', 'me/app', ['project']],
+    ['a worktree whose branch shares its name with someone else\'s fork branch', 'worktree', 'fix', 'someone/app', ['project']],
+    ['a worktree whose project reads its pull requests through another remote', 'worktree', 'fix', 'me/app', ['project'], readsThrough('upstream')],
+    ['a worktree that branch status cannot read', 'worktree', 'fix', 'me/app', ['project'], readsThrough(null)],
+    ['a worktree of a repository with no project', 'worktree', 'fix', 'me/app', []],
+    ['a worktree whose main checkout only holds another repository\'s project', 'worktree', 'fix', 'me/app', ['nested']],
+    ['a worktree that is a project of its own', 'worktree', 'fix', 'me/app', ['project', 'worktree']],
+  ])('wakes on a merge when the session is in %s, which the cleanup does not archive', async (_name, checkout, head, headRepository, projectKeys, readProviderRemote = readsThrough('origin')) => {
+    const checkouts = await createCheckouts();
+    const { tracked, readers, move } = createTracked();
+    const { runtime, openCode, until } = await createRuntime({ cleanupOnMerge: true, projects: projectKeys.map((key) => checkouts[key]) });
+    runtime.attach({ trackedItems: tracked, readers, readProviderRemote });
+    await runtime.watch({ sessionID: SESSION, directory: checkouts[checkout], url: URL_7 });
+
+    move(pull({ state: 'merged', head, headRepository, checks: null }));
+    expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
+    await runtime.flush();
+    expect(openCode.state.admitted.map((message) => message.metadata.events)).toEqual([['merged']]);
   });
 
   it('refuses what it cannot follow, with the reason', async () => {
@@ -555,9 +762,11 @@ describe('createPrWatchRuntime', () => {
     const firstAdmission = Promise.withResolvers();
     const loseFirstResponse = Promise.withResolvers();
     const admit = openCode.fetchImpl;
+    let loseFirst = true;
     openCode.fetchImpl = vi.fn(async (url, init) => {
       const response = await admit(url, init);
-      if (new URL(url).pathname.endsWith('/synthetic') && response.ok) {
+      if (loseFirst && new URL(url).pathname.endsWith('/synthetic') && response.ok) {
+        loseFirst = false;
         firstAdmission.resolve();
         await loseFirstResponse.promise;
         throw new Error('response lost');
@@ -615,10 +824,10 @@ describe('createPrWatchRuntime', () => {
     const gate = new Promise((resolve) => { release = resolve; });
     const checking = Promise.withResolvers();
     const { runtime, openCode } = await createRuntime({
-      isSessionArchived: async () => {
+      readArchiveState: async () => {
         checking.resolve();
         await gate;
-        return false;
+        return 'active';
       },
     });
     runtime.attach({ trackedItems: tracked, readers });
@@ -730,5 +939,149 @@ describe('createPrWatchRuntime', () => {
     await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_8 });
     await expect(runtime.unwatch(SESSION)).resolves.toEqual({ watching: [], stopped: true });
     expect(tracked.interest.size).toBe(0);
+  });
+
+  it('gates persisted wake delivery until hub connect, resets failures, and preserves wake.notBefore grace', async () => {
+    const dataDir = await makeDataDir();
+    let clock = 100_000;
+    await fs.writeFile(path.join(dataDir, 'pr-watch.json'), JSON.stringify({
+      version: 1,
+      revision: 1,
+      watches: [
+        {
+          sessionID: SESSION,
+          directory: DIRECTORY,
+          url: URL_7,
+          item: { provider: 'github', kind: 'pull', owner: 'acme', repo: 'app', number: 7 },
+          startedAt: clock - 1_000,
+          baselineAt: clock - 1_000,
+          last: { state: 'open', headSha: 'a1', checks: 'failure', merge: 'clean', activity: 0, title: 'Fix' },
+          wake: { events: ['checks-failed'], messageID: null, failedChecks: [], authors: [] },
+        },
+        {
+          sessionID: 'ses_grace_1',
+          directory: DIRECTORY,
+          url: URL_8,
+          item: { provider: 'github', kind: 'pull', owner: 'acme', repo: 'app', number: 8 },
+          startedAt: clock - 1_000,
+          baselineAt: clock - 1_000,
+          last: { state: 'merged', headSha: 'a2', checks: 'success', merge: 'clean', activity: 0, title: 'Merged' },
+          wake: { events: ['merged'], messageID: null, failedChecks: [], authors: [], notBefore: clock + 180_000 },
+        },
+      ],
+    }));
+
+    const openCode = createOpenCode();
+    let failNext = true;
+    const baseFetch = openCode.fetchImpl;
+    openCode.fetchImpl = vi.fn(async (url, init) => {
+      if (failNext && new URL(url).pathname.endsWith('/synthetic')) {
+        failNext = false;
+        return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      return baseFetch(url, init);
+    });
+    let connected = false;
+    let statusHandler = () => {};
+    const hub = {
+      isConnected: () => connected,
+      subscribeEvent: () => () => {},
+      subscribeStatus: (handler) => { statusHandler = handler; return () => {}; },
+    };
+    const runtime = createPrWatchRuntime({
+      buildOpenCodeUrl: (fetchPath) => `http://opencode.test${fetchPath}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      dataDir,
+      fetchImpl: openCode.fetchImpl,
+      now: () => clock,
+      quietMs: 0,
+      retryDelayMs: () => 60_000,
+    });
+    runtimes.push(runtime);
+    runtime.start(hub);
+    await runtime.load();
+    expect(runtime.snapshot().revision).toBeGreaterThanOrEqual(clock);
+    for (let tick = 0; tick < 10; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+
+    expect(openCode.fetchImpl).not.toHaveBeenCalled();
+
+    // First connect fails once (entering 60s backoff); second connect resets failures and delivers immediately.
+    connected = true;
+    statusHandler({ type: 'connect' });
+    expect(await until(() => openCode.fetchImpl.mock.calls.length === 1)).toBe(true);
+    expect(openCode.state.admitted).toHaveLength(0);
+
+    statusHandler({ type: 'connect' });
+    expect(await openCode.until(() => openCode.state.admitted.length === 1)).toBe(true);
+    expect(openCode.state.admitted[0].sessionID).toBe(SESSION);
+    // The merged watch with future wake.notBefore must still wait out its merge cleanup grace.
+    expect(await until(() => runtime.snapshot().watches.length === 1)).toBe(true);
+    expect(runtime.snapshot().watches.map((entry) => entry.sessionID)).toEqual(['ses_grace_1']);
+  });
+
+  it('recovers from a genuine 409 ID conflict by rotating and persisting a fresh message ID once', async () => {
+    const dataDir = await makeDataDir();
+    const conflictingId = 'msg_000000000001prconflict0001';
+    await fs.writeFile(path.join(dataDir, 'pr-watch.json'), JSON.stringify({
+      version: 1,
+      revision: 1,
+      watches: [{
+        sessionID: SESSION,
+        directory: DIRECTORY,
+        url: URL_7,
+        item: parsePullRequestUrl(URL_7),
+        startedAt: ARM_AT,
+        baselineAt: ARM_AT,
+        last: { state: 'open', checks: 'failure', merge: 'clean', activity: 0, headSha: 'a1', title: 'Fix' },
+        wake: { events: ['checks-failed'], messageID: conflictingId, failedChecks: ['ci'], authors: [] },
+      }],
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const openCode = createOpenCode();
+    openCode.state.seen.set(conflictingId, { sessionID: 'ses_other', type: 'user' });
+    const { runtime } = await createRuntime({ dataDir, openCode });
+    await runtime.load();
+
+    expect(await openCode.until(() => openCode.state.admitted.length === 1)).toBe(true);
+    expect(await until(() => runtime.snapshot().watches.length === 0)).toBe(true);
+    const postedIds = openCode.fetchImpl.mock.calls
+      .filter(([url]) => new URL(url).pathname.endsWith('/synthetic'))
+      .map(([, init]) => JSON.parse(init.body).id);
+    expect(postedIds).toHaveLength(3);
+    expect(postedIds.slice(0, 2)).toEqual([conflictingId, conflictingId]);
+    expect(postedIds[2]).not.toBe(conflictingId);
+    expect(openCode.state.admitted[0].id).toBe(postedIds[2]);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('does not silently drop a PR wake when HTTP 409 persists after rotation', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { tracked, readers, move } = createTracked();
+    const openCode = createOpenCode();
+    const baseFetch = openCode.fetchImpl;
+    openCode.fetchImpl = vi.fn(async (url, init) => {
+      if (new URL(url).pathname.endsWith('/synthetic')) return json({ _tag: 'ConflictError', message: 'conflict' }, 409);
+      return baseFetch(url, init);
+    });
+    const runtime = createPrWatchRuntime({
+      buildOpenCodeUrl: (fetchPath) => `http://opencode.test${fetchPath}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      dataDir: await makeDataDir(),
+      fetchImpl: openCode.fetchImpl,
+      quietMs: 0,
+      retryDelayMs: () => 60_000,
+    });
+    runtimes.push(runtime);
+    runtime.start(null);
+    runtime.attach({ trackedItems: tracked, readers });
+    await runtime.watch({ sessionID: SESSION, directory: DIRECTORY, url: URL_7 });
+    move(pull({ checks: { state: 'failure' } }));
+
+    expect(await until(() => openCode.fetchImpl.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/synthetic')).length === 3)).toBe(true);
+    expect(runtime.snapshot().watches).toHaveLength(1);
+    expect(openCode.state.admitted).toEqual([]);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 });

@@ -10,6 +10,7 @@ import {
 import type { TurnHistorySignals } from '../lib/turns/historySignals';
 import { getMemoryLimits, type SessionHistoryMeta } from '@/stores/types/sessionTypes';
 import { isMobileSurfaceRuntime } from '@/lib/runtimeSurface';
+import { afterDelay } from '@/lib/timing/afterDelay';
 
 type ViewportAnchor = { messageId: string; offsetTop: number };
 type TimelineIdentityToken = { key: string | null; connected: boolean };
@@ -31,7 +32,7 @@ interface UseChatTimelineControllerOptions {
     scrollRef: React.RefObject<HTMLDivElement | null>;
     messageListRef: React.RefObject<MessageListHandle | null>;
     loadMoreMessages: (sessionId: string, direction: 'up' | 'down') => Promise<void>;
-    goToBottom: (mode?: 'instant' | 'smooth') => void;
+    goToBottom: ReturnType<typeof import('@/hooks/useChatTimelineScroll').useChatTimelineScroll>['goToBottom'];
     releaseAutoFollow: () => void;
     isPinned: boolean;
     showScrollButton: boolean;
@@ -48,7 +49,7 @@ export interface UseChatTimelineControllerResult {
     showScrollToBottom: boolean;
     turnWindowModel: TurnWindowModel;
     loadEarlier: (options?: { userInitiated?: boolean }) => Promise<void>;
-    loadHistoryUntilMessage: (messageId: string, options: { maxBatches: number }) => Promise<boolean>;
+    loadHistoryUntilMessage: (messageId: string, options: { maxBatches: number; shouldContinue?: () => boolean }) => Promise<boolean>;
     revealBufferedTurns: () => Promise<boolean>;
     resumeToBottom: () => void;
     resumeToBottomInstant: () => Promise<void>;
@@ -67,7 +68,8 @@ const resolveHistoryScrollThreshold = (clientHeight: number): number => Math.max
     clientHeight * HISTORY_SCROLL_VIEWPORT_FACTOR,
 )
 const HISTORY_RENDER_WAIT_TIMEOUT_MS = 250
-const HISTORY_LOAD_WAIT_LIMIT = 40
+const HISTORY_LOAD_WAIT_MS = 10_000
+const HISTORY_STALL_RETRY_MS = [250, 500, 1000]
 const HISTORY_INTERACTION_GUARD_MS = 2000
 const SCROLL_PIN_TIMEOUT_MS = 2500
 const turnModelCache = new WeakMap<ChatMessageEntry[], TurnWindowModel>()
@@ -450,11 +452,12 @@ export const useChatTimelineController = ({
         const didPrepend = isPrepend || isSnapshotPrepend;
         const shouldConsumeSnapshot = Boolean(snap && (isPrepend || isSnapshotPrepend));
 
+        const historyVirtualized = messageListRef.current?.isHistoryVirtualized() ?? false;
         const updateTracking = () => {
             prependTrackingRef.current = {
                 oldestId: currentOldestId,
                 newestId: currentNewestId,
-                scrollHeight: container.scrollHeight,
+                scrollHeight: historyVirtualized ? 0 : container.scrollHeight,
             };
         };
 
@@ -484,8 +487,6 @@ export const useChatTimelineController = ({
             updateTracking();
             return;
         }
-
-        const historyVirtualized = messageListRef.current?.isHistoryVirtualized() ?? false;
 
         if (snap && shouldConsumeSnapshot) {
             prePrependScrollRef.current = null;
@@ -623,25 +624,32 @@ export const useChatTimelineController = ({
 
     const loadHistoryUntilMessage = React.useCallback(async (
         messageId: string,
-        options: { maxBatches: number },
+        { maxBatches, shouldContinue }: Parameters<UseChatTimelineControllerResult['loadHistoryUntilMessage']>[1],
     ): Promise<boolean> => {
         const targetIdentity = timelineIdentityRef.current;
         const isLoaded = () => messageListRef.current?.hasMessageRow(messageId)
             ?? messagesRef.current.some((message) => message.info.id === messageId);
         let batches = 0;
-        let waits = 0;
-        while (targetIdentity.connected && timelineIdentityRef.current === targetIdentity) {
+        let stalls = 0;
+        let waitUntil = Date.now() + HISTORY_LOAD_WAIT_MS;
+        while (targetIdentity.connected && timelineIdentityRef.current === targetIdentity && shouldContinue?.() !== false) {
             if (isLoaded()) return true;
-            if (batches >= options.maxBatches || !historySignalsRef.current.hasMoreAboveTurns) return false;
-            if (isLoadingOlderRef.current) {
-                waits += 1;
-                if (waits > HISTORY_LOAD_WAIT_LIMIT) return false;
+            if (batches >= maxBatches || !(historySignalsRef.current.hasMoreAboveTurns || historySignalsRef.current.historyLoading)) return false;
+            if (isLoadingOlderRef.current || !historySignalsRef.current.hasMoreAboveTurns) {
+                if (Date.now() > waitUntil) return false;
                 await waitForNextRenderCommitOrTimeout();
                 continue;
             }
-            batches += 1;
             const grew = await fetchOlderHistory({ preserveViewport: true }).catch(() => false);
-            if (!grew) return timelineIdentityRef.current === targetIdentity && isLoaded();
+            if (grew) {
+                batches += 1;
+                stalls = 0;
+            } else if (!isLoaded()) {
+                const retryIn = HISTORY_STALL_RETRY_MS[stalls++];
+                if (retryIn === undefined) return false;
+                await new Promise<void>((resolve) => { afterDelay(retryIn, resolve); });
+            }
+            waitUntil = Date.now() + HISTORY_LOAD_WAIT_MS;
         }
         return false;
     }, [fetchOlderHistory, messageListRef, waitForNextRenderCommitOrTimeout]);
@@ -709,12 +717,7 @@ export const useChatTimelineController = ({
                 };
                 attemptPendingScrollRequest();
             });
-
-            if (result) {
-                return true;
-            }
-
-            return false;
+            return result;
         } finally {
             if (timelineIdentityRef.current === targetIdentity) {
                 setPendingRevealWork(false);
@@ -757,12 +760,7 @@ export const useChatTimelineController = ({
                 };
                 attemptPendingScrollRequest();
             });
-
-            if (result) {
-                return true;
-            }
-
-            return false;
+            return result;
         } finally {
             if (timelineIdentityRef.current === targetIdentity) {
                 setPendingRevealWork(false);
@@ -773,13 +771,13 @@ export const useChatTimelineController = ({
     const resumeToBottom = React.useCallback(async () => {
         setPendingRevealWork(false);
         setIsLoadingOlder(false);
-        goToBottom('smooth');
+        goToBottom('smooth', { takeViewport: true });
     }, [goToBottom]);
 
     const resumeToBottomInstant = React.useCallback(async () => {
         setPendingRevealWork(false);
         setIsLoadingOlder(false);
-        goToBottom('instant');
+        goToBottom('instant', { takeViewport: true });
     }, [goToBottom]);
 
     const handleActiveTurnChange = React.useCallback((turnId: string | null) => {

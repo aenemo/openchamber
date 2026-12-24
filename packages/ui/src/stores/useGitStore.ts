@@ -1,6 +1,7 @@
 import React from 'react';
 import { create } from 'zustand';
 import { devtools } from 'zustand/middleware';
+import { useShallow } from 'zustand/react/shallow';
 import type {
   GitStatus,
   GitBranch,
@@ -12,7 +13,11 @@ import type {
 } from '@/lib/api/types';
 import { getDeferredSafeStorage, listStorageKeys } from '@/stores/utils/safeStorage';
 import { getRuntimeKey } from '@/lib/runtime-switch';
-import { GitDirectoriesUnsupportedError, listGitDirectories } from '@/lib/gitApiHttp';
+import { GitDirectoriesUnsupportedError, listGitDirectories, type GitDirectoriesListing } from '@/lib/gitDirectories';
+import { beginDiffRead, dropIdleDiffReads, inFlightDiffReads } from './gitDiffReads';
+import { mergeGitStatus } from './gitStatusMerge';
+import { answerStatusRead, type StatusReadOutcome } from './gitStatusRead';
+import { selectAutoNestedRepoExclusions, selectNestedRepos, type NestedRepoDiscoveryEntry } from './nestedRepoDiscovery';
 import { notifyGitStatusInvalidated, subscribeGitStatusInvalidations } from '@/lib/gitStatusInvalidation';
 import { GitRepositoryUnreadableError } from '@/lib/gitRepositoryUnreadable';
 import { getWorktreeBootstrapState } from '@/lib/worktrees/worktreeBootstrap';
@@ -34,7 +39,7 @@ const DIFF_CACHE_MAX_GLOBAL_ENTRIES = 200;
 type GitStatusFetchMode = 'full' | 'light';
 type GitStatusRequestOptions = { mode?: 'light'; fresh?: boolean };
 
-export type NestedRepoDiscovery = string[] | null | 'unsupported';
+export type { NestedRepoDiscovery } from './nestedRepoDiscovery';
 
 type CachedGitDiff = {
   original: string;
@@ -49,6 +54,7 @@ interface DirectoryGitState {
   isGitRepo: boolean | null;
   repoUnreadable: string | null;
   status: GitStatus | null;
+  linesOwed: boolean;
   branches: GitBranch | null;
   log: GitLogResponse | null;
   identity: GitIdentitySummary | null;
@@ -95,10 +101,11 @@ interface GitStore {
   clearDiffCache: (directory: string, filePaths?: string[]) => void;
   fetchAllDiffs: (directory: string, git: GitAPI) => Promise<void>;
   prefetchDiffs: (directory: string, git: GitAPI, filePaths: string[], options?: { maxFiles?: number }) => Promise<void>;
+  beginDiffRead: (directory: string, filePath: string) => () => void;
 
   setLogMaxCount: (directory: string, maxCount: number) => void;
 
-  nestedReposByRoot: Map<string, NestedRepoDiscovery>;
+  nestedReposByRoot: Map<string, NestedRepoDiscoveryEntry>;
   nestedRepoSelection: Map<string, string>;
   autoNestedRepoSelections: Set<string>;
   staleClearedSelections: Map<string, Set<string>>;
@@ -122,9 +129,8 @@ interface GitAPI {
   getGitFileDiff?: (directory: string, options: { path: string; staged?: boolean; previousPath?: string }) => Promise<GitFileDiffResponse>;
 }
 
-const inFlightDiffFetchesByDirectory = new Map<string, Set<string>>();
 const diffFetchGenerationByDirectory = new Map<string, number>();
-const inFlightStatusFetches = new Map<string, { promise: Promise<boolean>; statusMutationRevision: number }>();
+const inFlightStatusFetches = new Map<string, { promise: Promise<StatusReadOutcome>; statusMutationRevision: number }>();
 const inFlightEnsureAllByDirectory = new Map<string, Promise<void>>();
 const unreadableReadsInARow = new Map<string, number>();
 const directoriesAskingRemotes = new Set<string>();
@@ -182,8 +188,8 @@ const bumpStatusMutationRevision = (runtimeKey: string, directory: string): void
 const getStatusMutationRevision = (runtimeKey: string, directory: string): number =>
   statusMutationRevisionByDirectory.get(runtimeDirectoryKey(runtimeKey, directory)) ?? 0;
 
-subscribeGitStatusInvalidations((directory) => {
-  bumpStatusMutationRevision(getRuntimeKey(), directory);
+subscribeGitStatusInvalidations((directory, runtimeKey = getRuntimeKey()) => {
+  bumpStatusMutationRevision(runtimeKey, directory);
 });
 
 const getDiffFetchGeneration = (directory: string): number =>
@@ -195,21 +201,13 @@ const bumpDiffFetchGeneration = (directory: string): number => {
   return next;
 };
 
-const getInFlightDiffs = (directory: string): Set<string> => {
-  const key = runtimeDirectoryKey(getRuntimeKey(), directory);
-  const existing = inFlightDiffFetchesByDirectory.get(key);
-  if (existing) {
-    return existing;
-  }
-  const created = new Set<string>();
-  inFlightDiffFetchesByDirectory.set(key, created);
-  return created;
-};
+const getInFlightDiffs = (directory: string): Set<string> => inFlightDiffReads(runtimeDirectoryKey(getRuntimeKey(), directory));
 
 const createEmptyDirectoryState = (): DirectoryGitState => ({
   isGitRepo: null,
   repoUnreadable: null,
   status: null,
+  linesOwed: false,
   branches: null,
   log: null,
   identity: null,
@@ -503,7 +501,7 @@ const hasStatusChanged = (oldStatus: GitStatus | null, newStatus: GitStatus | nu
   if (oldStatus.current !== newStatus.current) return true;
   if (oldStatus.tracking !== newStatus.tracking) return true;
   if (oldStatus.isClean !== newStatus.isClean) return true;
-  if (oldStatus.unborn !== newStatus.unborn) return true;
+  if (oldStatus.unborn !== newStatus.unborn || oldStatus.headCommit !== newStatus.headCommit) return true;
   if (
     newStatus.upstreamComparison !== undefined
     && haveRemoteComparisonChanged(oldStatus.upstreamComparison, newStatus.upstreamComparison)
@@ -523,7 +521,7 @@ const hasStatusChanged = (oldStatus: GitStatus | null, newStatus: GitStatus | nu
   return false;
 };
 
-const getChangedFilePaths = (oldStatus: GitStatus | null, newStatus: GitStatus | null): Set<string> => {
+const getChangedFilePaths = (oldStatus: GitStatus | null, newStatus: GitStatus | null, linesWereOwed: boolean): Set<string> => {
   const changed = new Set<string>();
   if (!newStatus) return changed;
 
@@ -549,7 +547,7 @@ const getChangedFilePaths = (oldStatus: GitStatus | null, newStatus: GitStatus |
     }
   }
 
-  if (newStatus.diffStats !== undefined) {
+  if (newStatus.diffStats !== undefined && !linesWereOwed) {
     const oldStats = oldStatus?.diffStats;
     const newStats = newStatus.diffStats;
 
@@ -693,9 +691,7 @@ export const useGitStore = create<GitStore>()(
         directoriesAskingRemotes.clear();
         inFlightNestedRepoDiscovery.clear();
         unreadableReadsInARow.clear();
-        for (const [key, requests] of inFlightDiffFetchesByDirectory) {
-          if (requests.size === 0) inFlightDiffFetchesByDirectory.delete(key);
-        }
+        dropIdleDiffReads();
         diffFetchGenerationByDirectory.clear();
         set({
           runtimeKey,
@@ -744,13 +740,13 @@ export const useGitStore = create<GitStore>()(
           const existing = inFlightStatusFetches.get(statusFetchKey)
             ?? (statusFetchMode === 'light' ? inFlightStatusFetches.get(getStatusFetchKey(runtimeKey, directory, 'full')) : undefined);
           if (existing && existing.statusMutationRevision === statusMutationRevision) {
-            return existing.promise;
+            return answerStatusRead(existing.promise, options.throwOnError);
           }
         }
 
         const token = startRequest(directory, 'status', true);
-        const fetchPromise = (async () => {
-          const { silent = false } = options;
+        const fetchPromise = (async (): Promise<StatusReadOutcome> => {
+          const loadingToken = options.silent ? null : startRequest(directory, 'visible status');
           const { directories } = get();
           let dirState = directories.get(directory);
 
@@ -758,7 +754,7 @@ export const useGitStore = create<GitStore>()(
             dirState = createEmptyDirectoryState();
           }
 
-          if (!silent) {
+          if (loadingToken) {
             const newDirectories = new Map(get().directories);
             const d = newDirectories.get(directory) ?? createEmptyDirectoryState();
             newDirectories.set(directory, { ...d, isLoadingStatus: true });
@@ -766,6 +762,7 @@ export const useGitStore = create<GitStore>()(
           }
 
           let statusChanged = false;
+          let failure: StatusReadOutcome['failure'];
 
           try {
             const now = Date.now();
@@ -777,7 +774,7 @@ export const useGitStore = create<GitStore>()(
             let isRepo = dirState.isGitRepo === true;
             if (shouldProbeRepository) {
               isRepo = await git.checkIsGitRepository(directory);
-              if (!isRequestCurrent(token, directory)) return false;
+              if (!isRequestCurrent(token, directory)) return { changed: false };
             }
 
             if (!isRepo) {
@@ -789,12 +786,12 @@ export const useGitStore = create<GitStore>()(
                 isGitRepo: false,
                 repoUnreadable: null,
                 status: null,
-                isLoadingStatus: false,
+                linesOwed: false,
                 lastRepoCheckAt: now,
                 lastStatusFetch: now,
               });
               set({ directories: newDirectories });
-              return false;
+              return { changed: false };
             }
 
             let statusOptions: GitStatusRequestOptions | undefined;
@@ -805,16 +802,19 @@ export const useGitStore = create<GitStore>()(
             }
             const newStatus = await git.getGitStatus(directory, statusOptions);
             unreadableReadsInARow.delete(runtimeDirectoryKey(getRuntimeKey(), directory));
-            if (!isRequestCurrent(token, directory)) return false;
-            if (getWorktreeBootstrapState(directory)?.status === 'pending') return false;
+            if (!isRequestCurrent(token, directory)) return { changed: false };
+            if (getWorktreeBootstrapState(directory)?.status === 'pending') return { changed: false };
 
             const latestState = get().directories.get(directory) ?? createEmptyDirectoryState();
-            if (hasStatusChanged(latestState.status, newStatus)) {
+            const light = statusFetchMode === 'light';
+            const mergedStatus = mergeGitStatus(latestState.status, newStatus, light);
+            const linesOwed = light && (latestState.status === null || latestState.linesOwed);
+            if (hasStatusChanged(latestState.status, mergedStatus)) {
               statusChanged = true;
               const newDirectories = new Map(get().directories);
               const currentDirState = newDirectories.get(directory) ?? createEmptyDirectoryState();
 
-              const changedPaths = getChangedFilePaths(currentDirState.status, newStatus);
+              const changedPaths = getChangedFilePaths(currentDirState.status, newStatus, currentDirState.linesOwed);
               const indexStatusChanged = hasIndexStatusChanged(currentDirState.status, newStatus);
 
               const oldPaths = new Set((currentDirState.status?.files ?? []).map((f) => f.path));
@@ -837,23 +837,12 @@ export const useGitStore = create<GitStore>()(
                 bumpDiffFetchGeneration(directory);
               }
 
-              const mergedStatus = {
-                ...newStatus,
-                diffStats:
-                  newStatus.diffStats === undefined && currentDirState.status?.diffStats !== undefined
-                    ? currentDirState.status.diffStats
-                    : newStatus.diffStats,
-                upstreamComparison:
-                  newStatus.upstreamComparison === undefined
-                    ? currentDirState.status?.upstreamComparison
-                    : newStatus.upstreamComparison,
-              };
-
               newDirectories.set(directory, {
                 ...currentDirState,
                 isGitRepo: true,
                 repoUnreadable: null,
                 status: mergedStatus,
+                linesOwed,
                 diffCache: nextDiffCache,
                 indexRevision: indexStatusChanged ? currentDirState.indexRevision + 1 : currentDirState.indexRevision,
                 lastRepoCheckAt: shouldProbeRepository ? now : currentDirState.lastRepoCheckAt,
@@ -869,6 +858,7 @@ export const useGitStore = create<GitStore>()(
                 ...currentDirState,
                 isGitRepo: true,
                 repoUnreadable: null,
+                linesOwed,
                 lastRepoCheckAt: shouldProbeRepository ? now : currentDirState.lastRepoCheckAt,
                 lastStatusFetch: Date.now(),
                 lastStatusChange: currentDirState.lastStatusChange,
@@ -885,15 +875,13 @@ export const useGitStore = create<GitStore>()(
               const currentDirState = get().directories.get(directory) ?? createEmptyDirectoryState();
               if (currentDirState.isGitRepo !== true || !currentDirState.status || readsInARow > 1) {
                 const newDirectories = new Map(get().directories);
-                newDirectories.set(directory, { ...currentDirState, isGitRepo: null, repoUnreadable: unreadable, status: null });
+                newDirectories.set(directory, { ...currentDirState, isGitRepo: null, repoUnreadable: unreadable, status: null, linesOwed: false });
                 set({ directories: newDirectories });
               }
             }
-            if (options.throwOnError) {
-              throw error;
-            }
+            failure = { error };
           } finally {
-            if (!silent && isRequestCurrent(token, directory)) {
+            if (loadingToken && isRequestCurrent(loadingToken, directory)) {
               const newDirectories = new Map(get().directories);
               const d = newDirectories.get(directory) ?? createEmptyDirectoryState();
               newDirectories.set(directory, { ...d, isLoadingStatus: false });
@@ -901,13 +889,13 @@ export const useGitStore = create<GitStore>()(
             }
           }
 
-          return statusChanged;
+          return { changed: statusChanged, failure };
         })();
 
         inFlightStatusFetches.set(statusFetchKey, { promise: fetchPromise, statusMutationRevision });
 
         try {
-          return await fetchPromise;
+          return await answerStatusRead(fetchPromise, options.throwOnError);
         } finally {
           if (inFlightStatusFetches.get(statusFetchKey)?.promise === fetchPromise) {
             inFlightStatusFetches.delete(statusFetchKey);
@@ -916,7 +904,7 @@ export const useGitStore = create<GitStore>()(
       },
 
       moveStatusPathsOptimistically: (directory, paths, direction) => {
-        const normalizedPaths = new Set(paths.map((path) => path.trim()).filter(Boolean));
+        const normalizedPaths = new Set(paths.filter(Boolean));
         if (normalizedPaths.size === 0) {
           return null;
         }
@@ -1208,10 +1196,12 @@ export const useGitStore = create<GitStore>()(
         await get().prefetchDiffs(directory, git, limitedFilesToFetch, { maxFiles: DIFF_PREFETCH_MAX_FILES });
       },
 
+      beginDiffRead: (directory, filePath) => beginDiffRead(runtimeDirectoryKey(getRuntimeKey(), directory), filePath),
+
       prefetchDiffs: async (directory, git, filePaths, options = {}) => {
         const dirState = get().directories.get(directory);
         if (!dirState?.status?.files || dirState.status.files.length === 0 || filePaths.length === 0) return;
-        if (!git.getGitFileDiff) return;
+        if (!git.getGitFileDiff || dirState.linesOwed) return;
 
         const { maxFiles = DIFF_PREFETCH_FOCUS_MAX_FILES } = options;
         const availablePaths = new Set(dirState.status.files.map((file) => file.path));
@@ -1359,25 +1349,24 @@ export const useGitStore = create<GitStore>()(
         }
 
         const discovery = (async () => {
-          let repositories: string[] | null = null;
+          let listing: GitDirectoriesListing | null = null;
           let unsupported = false;
           try {
-            repositories = await listGitDirectories(root);
+            listing = await listGitDirectories(root);
           } catch (error) {
             if (error instanceof GitDirectoriesUnsupportedError) {
               unsupported = true;
             } else {
               console.error('Failed to discover nested git repositories:', error);
             }
-            repositories = null;
           }
 
           if (runtimeKey !== getRuntimeKey() || runtimeGeneration !== gitRuntimeGeneration) return;
 
           const previous = get().nestedReposByRoot.get(root);
-          const nextValue: NestedRepoDiscovery = unsupported
+          const nextValue: NestedRepoDiscoveryEntry = unsupported
             ? (previous ?? 'unsupported')
-            : (repositories ?? previous ?? null);
+            : (listing ?? previous ?? null);
           const next = new Map(get().nestedReposByRoot);
           next.set(root, nextValue);
           set({ nestedReposByRoot: next });
@@ -1552,10 +1541,7 @@ export const useEffectiveGitDirectory = (root: string | null) => {
 };
 
 export const useNestedRepos = (root: string | null) => {
-  return useGitStore((state) => {
-    if (!root) return undefined;
-    return state.nestedReposByRoot.get(root);
-  });
+  return useGitStore((state) => (root ? selectNestedRepos(state, root) : undefined));
 };
 
 export const useNestedRepoSelection = (root: string | null) => {
@@ -1569,12 +1555,8 @@ export const useAutoNestedRepoSelection = (root: string | null) => {
   return useGitStore((state) => (root ? state.autoNestedRepoSelections.has(root) : false));
 };
 
-export const useStaleClearedSelections = (root: string | null) => {
-  return useGitStore((state) => {
-    if (!root) return null;
-    return state.staleClearedSelections.get(root) ?? null;
-  });
-};
+export const useAutoNestedRepoExclusions = (root: string | null) =>
+  useGitStore(useShallow((state) => root ? selectAutoNestedRepoExclusions(state, root) : null));
 
 export const useGitBranchLabel = (directory: string | null) => {
   return useGitStore((state) => {

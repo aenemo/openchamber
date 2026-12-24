@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { RELEASE_VARIANT, resolveDesktopVariant } from '../desktop-variant.mjs';
 import { canaryBuildConfig } from './canary-build-config.mjs';
 import { desktopVariantBuildConfig } from './desktop-variant-build-config.mjs';
+import { localMacSigningArgs } from './local-mac-signing.mjs';
 import { resolveTargetArchitecture } from './target-architecture.mjs';
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -118,6 +119,10 @@ const build = () => {
     console.log(`[electron] building ${variant.appName}: separate app id, profile and data directory`);
   }
   const targetArchitecture = resolveTargetArchitecture({ environment: env, builderArgs });
+
+  if (process.platform === 'darwin') {
+    builderArgs.push(...localMacSigningArgs(env, builderArgs));
+  }
 
   if (process.platform === 'win32' && !env.CSC_LINK && !env.WINDOWS_CSC_LINK) {
     env.CSC_IDENTITY_AUTO_DISCOVERY = 'false';

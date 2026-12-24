@@ -3,7 +3,9 @@ import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { constants as fsConstants } from 'node:fs';
+import { directoryReachability, directoryUnreachableError } from '../directory-reachability/index.js';
 import { withSourceControlFileLock } from '../source-control/file-lock.js';
+import { LFS_CLIENT_MISSING_ERROR } from './lfs-discovery.js';
 import type { CheckoutHydration, HydrationPart, WorktreeBootstrapState } from './service-contracts.js';
 
 const VERSION = 1;
@@ -38,7 +40,7 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<PropertyKey, string>> = Object.freeze
   OUTCOME_UNKNOWN: 'Worktree bootstrap completion is unknown. Inspect the checkout and repair setup before use.',
   RUNTIME_UNSUPPORTED: 'Worktree checkout hydration is unsupported by this runtime',
   UNKNOWN: 'Worktree setup failed. Git\'s message is in the server log.',
-  GIT_LFS_CLIENT_MISSING: 'Git LFS is required but unavailable',
+  GIT_LFS_CLIENT_MISSING: LFS_CLIENT_MISSING_ERROR.message,
   CHECKOUT_TOO_LARGE: 'Worktree checkout has too many files to inspect',
   PATH_LENGTH_LIMIT: 'Git reported "File name too long". The worktree checkout path exceeds this system\'s path-length limit. Enable OS long paths or use a shorter repository path.',
   BRANCH_NAME_CONFLICT: 'Git could not create the worktree branch: its name clashes with an existing branch (the same name, or one nested inside the other). Rename the branch and create the worktree again.',
@@ -46,16 +48,22 @@ const SAFE_ERROR_MESSAGES: Readonly<Record<PropertyKey, string>> = Object.freeze
   LFS_SOURCE_LOCAL: 'Git LFS files weren\'t fetched: OpenChamber fetches them only through a network remote, and this worktree has none to use. The repository\'s remote is a folder on this computer, it has no remote, or its branch tracks none. Work in the repository folder itself, or start the worktree from a branch whose upstream is a network remote.',
 });
 
+const WORKTREE_POPULATION_TRANSPORT_FAILED_MESSAGE = 'Worktree files could not be downloaded from the partial-clone source';
+
 function errorMessageFor<Code>(code: Code): BootstrapFailureMessage | undefined;
 function errorMessageFor(code: PropertyKey) { return SAFE_ERROR_MESSAGES[code]; }
 
-export const worktreeBootstrapFailureMessage = <Code>(code: Code) => errorMessageFor(code) ?? null;
+export const worktreeBootstrapFailureMessage = <Code>(code: Code, hasHydration?: boolean) => (
+  code === 'TRANSPORT_FAILED' && hasHydration === false
+    ? WORKTREE_POPULATION_TRANSPORT_FAILED_MESSAGE
+    : errorMessageFor(code) ?? null
+);
 
 const KNOWN_FAILURE_CODES = new Map<string, string>([
   ['SOURCE_CONTROL_BINDING_STALE', 'STALE_BINDING'],
   ['SOURCE_CONTROL_BINDING_REPOSITORY_MISMATCH', 'STALE_REPOSITORY'],
   ['SOURCE_CONTROL_BINDING_CONTEXT_MISMATCH', 'STALE_CONFIG'],
-  ...['BRANCH_NAME_CONFLICT', 'STALE_BINDING', 'STALE_REPOSITORY', 'STALE_CONFIG', 'REMOTE_CHANGED', 'TIMEOUT', 'CANCELLED', 'RUNTIME_UNSUPPORTED', 'OUTCOME_UNKNOWN']
+  ...['BRANCH_NAME_CONFLICT', 'TRANSPORT_FAILED', 'STALE_BINDING', 'STALE_REPOSITORY', 'STALE_CONFIG', 'REMOTE_CHANGED', 'TIMEOUT', 'CANCELLED', 'RUNTIME_UNSUPPORTED', 'OUTCOME_UNKNOWN']
     .map((code): [string, string] => [code, code]),
 ]);
 
@@ -81,14 +89,23 @@ const invalidStore = <Cause>(cause?: Cause) => Object.assign(new Error('Worktree
 const capacityError = () => Object.assign(new Error('Worktree bootstrap storage capacity reached'), {
   code: 'WORKTREE_BOOTSTRAP_STORAGE_CAPACITY',
 });
+const RESOLVE_DEADLINE_MS = 3000;
 const directoryFingerprint = async (directory: string, fsImpl: typeof fs) => {
   const absolutePath = path.resolve(directory);
-  const realPath = await fsImpl.realpath(absolutePath).catch(() => absolutePath);
+  await directoryReachability.assertReachable(absolutePath);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(directoryUnreachableError(absolutePath)), RESOLVE_DEADLINE_MS);
+  });
+  const realPath = await Promise.race([fsImpl.realpath(absolutePath).catch(() => absolutePath), late]).finally(() => clearTimeout(timer));
   const normalized = path.normalize(realPath);
   const identity = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
   return crypto.createHash('sha256').update(identity).digest('base64url');
 };
 const cloneRecord = (value: StoredWorktreeBootstrapState): StoredWorktreeBootstrapState => JSON.parse(JSON.stringify(value));
+const sameRecord = (left: StoredWorktreeBootstrapState | undefined, right: StoredWorktreeBootstrapState) => (
+  left !== undefined && JSON.stringify(left) === JSON.stringify(right)
+);
 const isScrubbableRecord = (value: unknown): value is {
   code?: unknown; message?: unknown; displayUrl?: unknown;
 } => isPlainObject(value);
@@ -98,7 +115,7 @@ const redactDisplayEndpoint = <Value>(value: Value) => {
   return match ? `${match[1]}:${match[2]}` : value;
 };
 const scrubBootstrapState = (bootstrapState: WorktreeBootstrapState) => {
-  const value: { status?: unknown; errorCode?: unknown; error?: unknown } = JSON.parse(JSON.stringify(bootstrapState));
+  const value: { status?: unknown; errorCode?: unknown; error?: unknown; hydration?: unknown } = JSON.parse(JSON.stringify(bootstrapState));
   const visit = <Candidate>(candidate: Candidate) => {
     if (Array.isArray(candidate)) {
       candidate.forEach(visit);
@@ -112,14 +129,16 @@ const scrubBootstrapState = (bootstrapState: WorktreeBootstrapState) => {
   };
   visit(value);
   if (value.status === 'failed' && hasOwnMessage(value.errorCode)) {
-    value.error = errorMessageFor(value.errorCode);
+    value.error = value.errorCode === 'TRANSPORT_FAILED' && !value.hydration
+      ? WORKTREE_POPULATION_TRANSPORT_FAILED_MESSAGE
+      : errorMessageFor(value.errorCode);
   }
   return value;
 };
 const isSafeDisplayEndpoint = (value: unknown): value is string => {
   if (!isText(value)) return false;
   if (!value.includes('://')) {
-    const match = value.match(/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?:([^\s:\\]+)$/);
+    const match = value.match(/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?:([^\s:\\]+)$/);
     const checkoutPath = match?.[1];
     return Boolean(checkoutPath !== undefined && !/[?#]/.test(value) && !checkoutPath.startsWith('-')
       && checkoutPath.split('/').every((part) => part && part !== '.' && part !== '..'));
@@ -230,8 +249,13 @@ export function createWorktreeBootstrapStore({
     throw new TypeError('Worktree bootstrap store options are invalid');
   }
   let writes = Promise.resolve();
-  const enqueue = <Result>(operation: () => Promise<Result>) => {
-    const next = writes.then(() => withSourceControlFileLock(`${filePath}.lock`, operation, { fsImpl, waitMs: lockWaitMs }));
+  const forDirectory = <Result>(directory: string, operation: (fingerprint: string) => Promise<Result>) => {
+    const resolving = directoryFingerprint(directory, fsImpl);
+    resolving.catch(() => undefined);
+    const next = writes.then(async () => {
+      const fingerprint = await resolving;
+      return withSourceControlFileLock(`${filePath}.lock`, () => operation(fingerprint), { fsImpl, waitMs: lockWaitMs });
+    });
     writes = next.then(() => undefined, () => undefined);
     return next;
   };
@@ -269,8 +293,7 @@ export function createWorktreeBootstrapStore({
       throw error;
     }
   };
-  const write = (directory: string, bootstrapState: WorktreeBootstrapState) => enqueue(async () => {
-    const fingerprint = await directoryFingerprint(directory, fsImpl);
+  const write = (directory: string, bootstrapState: WorktreeBootstrapState) => forDirectory(directory, async (fingerprint) => {
     const record = parseBootstrapState(scrubBootstrapState(bootstrapState));
     const state = await readState();
     if (!Object.hasOwn(state.records, fingerprint) && Object.keys(state.records).length >= maxRecords) {
@@ -284,14 +307,13 @@ export function createWorktreeBootstrapStore({
     await writeState(state);
     return cloneRecord(record);
   });
-  const read = (directory: string) => enqueue(async () => {
+  const read = (directory: string) => forDirectory(directory, async (fingerprint) => {
     const state = await readState();
-    const record = state.records[await directoryFingerprint(directory, fsImpl)];
+    const record = state.records[fingerprint];
     return record ? cloneRecord(record) : null;
   });
-  const completeHydration = (directory: string) => enqueue(async () => {
+  const completeHydration = (directory: string) => forDirectory(directory, async (fingerprint) => {
     const state = await readState();
-    const fingerprint = await directoryFingerprint(directory, fsImpl);
     const current = state.records[fingerprint];
     if (current?.status !== 'failed' || !current.hydration
       || ['succeeded', 'not-needed'].includes(current.hydration.status)) return null;
@@ -302,9 +324,22 @@ export function createWorktreeBootstrapStore({
     await writeState(state);
     return cloneRecord(record);
   });
-  const remove = (directory: string, { ifMissingFailed = false } = {}) => enqueue(async () => {
+  const recoverFailure = (
+    directory: string,
+    expected: WorktreeBootstrapState,
+    ready: WorktreeBootstrapState,
+  ) => forDirectory(directory, async (fingerprint) => {
+    const expectedRecord = parseBootstrapState(scrubBootstrapState(expected));
+    const readyRecord = parseBootstrapState(scrubBootstrapState(ready));
+    if (expectedRecord.status !== 'failed' || readyRecord.status !== 'ready') throw invalidStore();
     const state = await readState();
-    const fingerprint = await directoryFingerprint(directory, fsImpl);
+    if (!sameRecord(state.records[fingerprint], expectedRecord)) return null;
+    state.records[fingerprint] = readyRecord;
+    await writeState(state);
+    return cloneRecord(readyRecord);
+  });
+  const remove = (directory: string, { ifMissingFailed = false } = {}) => forDirectory(directory, async (fingerprint) => {
+    const state = await readState();
     if (ifMissingFailed) {
       const current = state.records[fingerprint];
       if (current && current.status !== 'failed') return false;
@@ -321,5 +356,5 @@ export function createWorktreeBootstrapStore({
     return true;
   });
 
-  return Object.freeze({ write, read, completeHydration, remove });
+  return Object.freeze({ write, read, completeHydration, recoverFailure, remove });
 }

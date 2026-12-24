@@ -15,6 +15,7 @@ type ClientCall = {
   method: "switchModel" | "compact"
   directory?: string | null
   model?: ModelSelection
+  options?: { id?: string; delivery?: 'steer' | 'queue' }
 }
 
 const sessionOn = (model: ModelRef): Session => ({
@@ -47,8 +48,8 @@ beforeEach(() => {
     calls.push({ method: "switchModel", model, directory })
     if (switchError) throw switchError
   })
-  spyOn(opencodeClient, "compactSession").mockImplementation(async (_id, directory) => {
-    calls.push({ method: "compact", directory })
+  spyOn(opencodeClient, "compactSession").mockImplementation(async (_id, directory, options) => {
+    calls.push({ method: "compact", directory, ...(options && { options }) })
   })
   // The server holds what the sync store holds.
   spyOn(opencodeClient, "getSession").mockImplementation(async (id) => {
@@ -90,7 +91,22 @@ describe("compactSession", () => {
     expect(store.getSessionModelPick(SESSION_ID)).toBeNull()
   })
 
-  test("switches a changed model before compacting, both in the session directory", async () => {
+  test("[issue-7456] a model the composer only shows compacts on the session's own model", async () => {
+    await compactSession(SESSION_ID, { providerID: "provider", modelID: "model-b", variant: "high" }, DIRECTORY)
+
+    expect(calls).toEqual([{ method: "compact", directory: DIRECTORY }])
+  })
+
+  test("the model an unsent agent pick brought along compacts with it", async () => {
+    useSelectionStore.getState().pickSessionAgent(SESSION_ID, "plan")
+    await compactSession(SESSION_ID, { providerID: "provider", modelID: "model-b", variant: "high" }, DIRECTORY)
+
+    expect(calls[0]).toEqual({ method: "switchModel", model: { providerID: "provider", id: "model-b", variant: "high" }, directory: DIRECTORY })
+    useSelectionStore.getState().clearSessionSelections(SESSION_ID)
+  })
+
+  test("switches a picked model before compacting, both in the session directory", async () => {
+    useSelectionStore.getState().pickSessionModel(SESSION_ID, "provider", "model-b")
     await compactSession(SESSION_ID, { providerID: "provider", modelID: "model-b", variant: "high" }, DIRECTORY)
 
     expect(calls).toEqual([
@@ -99,7 +115,8 @@ describe("compactSession", () => {
     ])
   })
 
-  test("switches when only the reasoning variant changes", async () => {
+  test("switches when only the picked reasoning variant changes", async () => {
+    useSelectionStore.getState().pickSessionModel(SESSION_ID, "provider", "model-a")
     await compactSession(SESSION_ID, { providerID: "provider", modelID: "model-a", variant: "low" }, DIRECTORY)
 
     expect(calls).toEqual([
@@ -125,6 +142,7 @@ describe("compactSession", () => {
   })
 
   test("a failed switch leaves the transcript uncompacted", async () => {
+    useSelectionStore.getState().pickSessionModel(SESSION_ID, "provider", "model-b")
     switchError = new Error("switch refused")
 
     await expect(
@@ -142,6 +160,7 @@ describe("compactSession", () => {
       let switchStarted = () => {}
       const reachedSwitch = new Promise<void>((resolve) => { switchStarted = resolve })
       const pendingSwitch = new Promise<void>((resolve) => { finishSwitch = resolve })
+      useSelectionStore.getState().pickSessionModel(SESSION_ID, "provider", "model-b")
       spyOn(opencodeClient, "switchSessionModel").mockImplementation(() => {
         switchStarted()
         return pendingSwitch
@@ -199,4 +218,33 @@ describe("compactSession", () => {
 
     expect(calls).toEqual([{ method: "compact", directory: DIRECTORY }])
   })
+
+  test("passes a stable id and queue delivery for deferred compaction", async () => {
+    await compactSession(SESSION_ID, null, DIRECTORY, { id: 'msg_00000000compact', mode: 'queue' })
+
+    expect(calls).toEqual([{
+      method: "compact", directory: DIRECTORY,
+      options: { id: 'msg_00000000compact', delivery: 'queue' },
+    }])
+  })
+
+  for (const livePick of ['different', 'none'] as const) {
+    test(`a captured queued model overrides a ${livePick} live picker selection`, async () => {
+      if (livePick === 'different') useSelectionStore.getState().pickSessionModel(SESSION_ID, "provider", "model-c")
+      await compactSession(
+        SESSION_ID,
+        { providerID: "provider", modelID: "model-b", variant: "high" },
+        DIRECTORY,
+        { id: 'msg_00000000captured', mode: 'queue', selection: 'captured' },
+      )
+
+      expect(calls).toEqual([
+        { method: "switchModel", model: { providerID: "provider", id: "model-b", variant: "high" }, directory: DIRECTORY },
+        {
+          method: "compact", directory: DIRECTORY,
+          options: { id: 'msg_00000000captured', delivery: 'queue' },
+        },
+      ])
+    })
+  }
 })

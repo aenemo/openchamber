@@ -2,6 +2,8 @@
 import type { Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
+import { CARET_HEIGHT_SCALE } from './heightLimit';
+
 
 export const COMPOSER_EDITOR_THEME_SPEC = {
     '&': {
@@ -11,7 +13,8 @@ export const COMPOSER_EDITOR_THEME_SPEC = {
     '&.cm-focused': { outline: 'none' },
     '.cm-content': {
         padding: '0',
-        paddingInlineStart: '1px',
+        paddingLeft: '1px',
+        paddingRight: '12px',
         fontFamily: 'inherit',
         fontSize: 'inherit',
         lineHeight: 'inherit',
@@ -21,7 +24,7 @@ export const COMPOSER_EDITOR_THEME_SPEC = {
     '&.cm-editor .cm-cursor, &.cm-editor .cm-dropCursor': {
         borderLeftColor: 'var(--oc-composer-foreground, var(--surface-elevated-foreground))',
         borderLeftWidth: '2px',
-        transform: 'scaleY(1.15)',
+        transform: `scaleY(${CARET_HEIGHT_SCALE})`,
         transformOrigin: 'center',
     },
     '.cm-line': { padding: '0' },

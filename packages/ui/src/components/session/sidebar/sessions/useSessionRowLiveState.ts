@@ -1,5 +1,6 @@
 import React from 'react';
-import { useSessionTurnActivity } from '@/sync/global-session-status';
+import { useSessionTurnActivityDetails } from '@/sync/global-session-status';
+import { getBtwSessionID } from '@/lib/sessionBtwMetadata';
 import { useSessionBlockingRequests } from '@/sync/sync-context';
 import { useSessionMarkedUnread, useSessionUnread } from '@/sync/session-unread';
 import { useHasSessionTurnDuration } from '@/sync/session-turn-duration';
@@ -30,9 +31,10 @@ export function useSessionRowLiveState({
   const isZombie = useViewportStore(
     React.useCallback((state) => Boolean(state.sessionMemoryState.get(viewportSessionKey(session.id))?.isZombie), [session.id]),
   );
-  const turnActivity = useSessionTurnActivity(session.id);
+  const { activity: turnActivity, sourceSessionId } = useSessionTurnActivityDetails(session.id, getBtwSessionID(session));
   const isStreaming = turnActivity !== null;
-  const hasActivityDuration = useHasSessionTurnDuration(session.id, isStreaming);
+  const activitySessionId = sourceSessionId ?? session.id;
+  const hasActivityDuration = useHasSessionTurnDuration(activitySessionId, isStreaming);
   const isMovingToWorktree = useIsSessionWorktreeMovePending(session.id);
   const isAiRenaming = useIsSessionAiRenamePending(session.id, sessionDirectory);
   const isSessionActionPending = isMovingToWorktree || isAiRenaming;
@@ -46,14 +48,17 @@ export function useSessionRowLiveState({
   } = useSessionBlockingRequests(blockingBadgeSessionScopes);
   const needsAttention = useSessionUnread(session.id);
   const markedUnread = useSessionMarkedUnread(session.id);
+  const isFailed = !isSessionActionPending && !isStreaming && session.outcome === 'failed';
   const showUnreadStatus = !isSessionActionPending && !isStreaming && needsAttention && (!isActive || markedUnread);
-  const showStatusMarker = isStreaming || showUnreadStatus;
+  const showStatusMarker = isStreaming || isFailed || showUnreadStatus;
   const showActivityDuration = (isStreaming || showUnreadStatus) && hasActivityDuration;
   const waitingOnUser = hasPendingPermission || hasPendingForm;
   return {
     isZombie,
     turnActivity,
+    activitySessionId,
     isStreaming,
+    isFailed,
     isAiRenaming,
     isSessionActionPending,
     hasPendingPermission,

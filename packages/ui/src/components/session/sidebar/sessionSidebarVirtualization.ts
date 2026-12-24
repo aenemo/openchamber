@@ -24,7 +24,7 @@ export const findFirstVisibleSessionSidebarRowIndex = (
   scrollOffset: number,
 ): number => items.find((item) => item.end > scrollOffset)?.index ?? 0;
 
-const SECTION_SPACING_ESTIMATE = { 'pb-4': 16, 'pb-3': 12, 'pb-1.5': 6, 'pb-0.5': 2 } as const;
+const SECTION_SPACING_ESTIMATE = { 'pb-4': 16, 'pb-3': 12, 'pb-2': 8, 'pb-1.5': 6, 'pb-0.5': 2 } as const;
 
 type SectionSpacing = keyof typeof SECTION_SPACING_ESTIMATE;
 
@@ -216,11 +216,13 @@ export const sectionWrapperClass = (row: SessionSidebarRow, nextRow: SessionSide
 };
 
 export const sectionSpacingAfter = (row: SessionSidebarRow, nextRow: SessionSidebarRow | undefined): SectionSpacing | undefined => {
+  if (row.kind === 'caption' && row.computer) return undefined;
   if (nextRow?.kind === 'project-header' || nextRow?.kind === 'project-folder-header') {
     if (row.kind === 'caption') return undefined;
     if (row.kind === 'project-header' || row.kind === 'project-folder-header') return 'pb-0.5';
     return 'pb-3';
   }
   if (nextRow?.kind === 'activity-header' || nextRow?.kind === 'caption' || nextRow?.kind === 'search-archived-caption') return 'pb-4';
+  if (nextRow?.kind === 'date-header') return row.kind === 'activity-header' ? undefined : 'pb-2';
   return nextRow?.kind === 'group-header' && !isGroupWork(nextRow.group) && row.kind !== 'project-header' ? 'pb-1.5' : undefined;
 };

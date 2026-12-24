@@ -12,6 +12,7 @@ import { createUiAuth } from '../ui-auth/ui-auth.js';
 import { registerScheduledTaskRoutes } from '../scheduled-tasks/routes.js';
 import { createNotificationEmitterRuntime } from '../notifications/emitter-runtime.js';
 import { createProjectIdFromPath, projectConfigFileStemOf } from '../projects/project-id.js';
+import { isRecord, isString } from '../shared/object-guards.js';
 import { createSettingsRuntime } from './settings-runtime.js';
 
 const createRuntime = async ({
@@ -64,6 +65,70 @@ const createRuntime = async ({
 };
 
 describe('settings runtime', () => {
+  it('reads the persisted locale from preferences when the legacy settings mirror omits it', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime({
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+    });
+    try {
+      const preferences = path.join(tempRoot, 'preferences.json');
+      await fsPromises.writeFile(settingsFilePath, '{}');
+      await fsPromises.writeFile(preferences, JSON.stringify({
+        version: 1, fields: { locale: { value: 'zh-CN', updatedAt: 42 } },
+      }));
+      expect((await runtime.readSettingsFromDiskMigrated()).locale).toBe('zh-CN');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each([[true, 'pasted-images'], [false, 'none']])(
+    'migrates an attachment preference stored only in preferences.json (%s)',
+    async (legacy, mode) => {
+      const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime({
+        mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+      });
+      try {
+        const preferences = path.join(tempRoot, 'preferences.json');
+        await fsPromises.writeFile(settingsFilePath, '{}');
+        await fsPromises.writeFile(preferences, JSON.stringify({
+          version: 1, fields: { savePastedImagesAsFiles: { value: legacy, updatedAt: 42 } },
+        }));
+        expect((await runtime.readSettingsFromDisk()).attachmentSaveMode).toBe(mode);
+        await runtime.persistSettings({ lastDirectory: '/unrelated' });
+        expect((await runtime.readSettingsFromDisk()).attachmentSaveMode).toBe(mode);
+        const saved = JSON.parse(await fsPromises.readFile(preferences, 'utf8'));
+        expect(saved.fields.attachmentSaveMode).toEqual({ value: mode, updatedAt: 42 });
+        expect(saved.fields.savePastedImagesAsFiles).toEqual({ value: legacy, updatedAt: 42 });
+        const instance = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+        expect(instance).not.toHaveProperty('attachmentSaveMode');
+        expect(instance.savePastedImagesAsFiles).toBe(legacy);
+        await runtime.persistSettings({ attachmentSaveMode: 'all' });
+        expect((await runtime.readSettingsFromDisk()).attachmentSaveMode).toBe('all');
+        const rollback = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+        expect(rollback.savePastedImagesAsFiles).toBe(true);
+        expect(rollback).not.toHaveProperty('saveAllAttachmentsAsFiles');
+      } finally {
+        await cleanup();
+      }
+    },
+  );
+
+  it('persists the mobile push suppression switch on the instance', async () => {
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({
+      mergePersistedSettings: (current, changes) => ({ ...current, ...changes }),
+    });
+    try {
+      for (const enabled of [true, false]) {
+        await runtime.persistSettings({ suppressMobilePushWhileDesktopActive: enabled }, { surface: 'desktop' });
+        const disk = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+        expect(disk.suppressMobilePushWhileDesktopActive).toBe(enabled);
+        await expect(runtime.readSettingsFromDisk({ surface: 'mobile' })).resolves.toMatchObject({ suppressMobilePushWhileDesktopActive: enabled });
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('restores default-enabled search when a save or external edit removes its opt-out', async () => {
     const changed = vi.fn();
     const { runtime, settingsFilePath, cleanup } = await createRuntime({
@@ -346,9 +411,12 @@ describe('settings runtime', () => {
     it('does not remove the temporary file of a save another server is making', async () => {
       const { runtime, tempRoot, cleanup } = await merging();
       try {
-        const active = path.join(tempRoot, `settings.json.tmp-1-${Date.now()}-active`);
-        const abandoned = path.join(tempRoot, `settings.json.tmp-1-${Date.now() - 120_000}-old`);
+        const oldTimestamp = Date.now() - 120_000;
+        const active = path.join(tempRoot, `settings.json.tmp-${process.pid}-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174000`);
+        const abandoned = path.join(tempRoot, `settings.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174111`);
         await Promise.all([active, abandoned].map((file) => fsPromises.writeFile(file, '{}')));
+        await fsPromises.utimes(active, oldTimestamp / 1000, oldTimestamp / 1000);
+        await fsPromises.utimes(abandoned, oldTimestamp / 1000, oldTimestamp / 1000);
         await runtime.readSettingsFromDiskMigrated();
         expect((await fsPromises.readdir(tempRoot)).filter((name) => name.includes('.tmp-'))).toEqual([path.basename(active)]);
       } finally { await cleanup(); }
@@ -620,6 +688,61 @@ describe('settings runtime', () => {
       await runtime.reconcileExternalSettings({ source: 'settings', changedKeys: ['messageSearchEnabled'] });
       expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8')).themeId).toBe('kept');
     } finally { watch?.stop(); await cleanup(); }
+  });
+
+  it('lets an already-running managed config refresh seed missing preferences during reconciliation', async () => {
+    const startSettingsRead = Promise.withResolvers();
+    let runningRefresh = Promise.resolve();
+    const refreshed = vi.fn(() => {
+      startSettingsRead.resolve();
+      return runningRefresh;
+    });
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime({
+      onManagedPluginSettingsChanged: refreshed,
+    });
+    const preferences = path.join(tempRoot, 'preferences.json');
+    let watch;
+    try {
+      await fsPromises.writeFile(settingsFilePath, '{"agentWebToolEnabled":false}');
+      await fsPromises.writeFile(preferences, '{');
+      watch = runtime.watchSettingsFiles({ onChange: () => {} });
+      await watch.ready;
+      await fsPromises.unlink(preferences);
+      await fsPromises.writeFile(settingsFilePath, '{"agentWebToolEnabled":true}');
+      runningRefresh = startSettingsRead.promise.then(async () => { await runtime.readSettingsFromDiskMigrated(); });
+      await runtime.reconcileExternalSettings({ source: 'settings', changedKeys: ['agentWebToolEnabled'] });
+      expect(refreshed).toHaveBeenCalledOnce();
+      expect(JSON.parse(await fsPromises.readFile(preferences, 'utf8'))).toEqual({ version: 1, fields: {} });
+    } finally { watch?.stop(); startSettingsRead.resolve(); await runningRefresh; await cleanup(); }
+  });
+
+  it('applies and announces a reconciled edit if lock cleanup fails after publication', async () => {
+    const refreshed = vi.fn();
+    const announced = vi.fn();
+    const { runtime, settingsFilePath, cleanup } = await createRuntime({ onManagedPluginSettingsChanged: refreshed });
+    const unsubscribe = runtime.subscribeTakenInSettings(announced);
+    const unlink = fsPromises.unlink;
+    let watch;
+    let unlinkSpy;
+    try {
+      await fsPromises.writeFile(settingsFilePath, '{"agentWebToolEnabled":false}');
+      watch = runtime.watchSettingsFiles({ onChange: () => {} });
+      await watch.ready;
+      await fsPromises.writeFile(settingsFilePath, '{"agentWebToolEnabled":true}');
+      const change = { source: 'settings', changedKeys: ['agentWebToolEnabled'] };
+      unlinkSpy = vi.spyOn(fsPromises, 'unlink').mockImplementation(async (filePath) => {
+        if (filePath === `${settingsFilePath}.lock`) {
+          throw Object.assign(new Error('Injected lock unlink failure'), { code: 'EIO' });
+        }
+        return unlink(filePath);
+      });
+      await expect(runtime.reconcileExternalSettings(change)).rejects.toMatchObject({ code: 'SOURCE_CONTROL_LOCK_FAILED' });
+      unlinkSpy.mockRestore();
+      expect(refreshed).toHaveBeenCalledOnce();
+      expect(announced).toHaveBeenCalledExactlyOnceWith([change]);
+      await expect(runtime.reconcileExternalSettings(change)).resolves.toEqual([]);
+      expect(refreshed).toHaveBeenCalledOnce();
+    } finally { unlinkSpy?.mockRestore(); unsubscribe(); watch?.stop(); await cleanup(); }
   });
 
   it('gives an edited surface its new selection without removing the inherited selection of another surface', async () => {
@@ -949,6 +1072,11 @@ describe('settings runtime', () => {
       await runtime.persistSettings({ fallbackModel: 'openai/gpt-5.6' });
       await runtime.persistSettings({ accountSwitchProviders: ['anthropic'] });
       expect(onManagedPluginSettingsChanged).toHaveBeenCalledTimes(3);
+
+      // The title model reaches OpenCode through the managed config.
+      await runtime.persistSettings({ titleModelOverride: 'openai/gpt-5.6-mini', titleModelVariant: '' });
+      await runtime.persistSettings({ titleModelVariant: 'low' });
+      expect(onManagedPluginSettingsChanged).toHaveBeenCalledTimes(5);
     } finally {
       await cleanup();
     }
@@ -1350,13 +1478,16 @@ describe('settings runtime', () => {
     const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
     try {
       const settingsDir = path.dirname(settingsFilePath);
-      const orphan1 = path.join(settingsDir, 'settings.json.tmp-1234-11111-abc');
-      const orphan2 = path.join(settingsDir, 'settings.json.tmp-5678-22222-def');
+      const oldTimestamp = Date.now() - 120_000;
+      const orphan1 = path.join(settingsDir, `settings.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174000`);
+      const orphan2 = path.join(settingsDir, `settings.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174111`);
       const unrelated = path.join(settingsDir, 'other-file.json');
 
       await fsPromises.writeFile(orphan1, '{"broken": true}', 'utf8');
       await fsPromises.writeFile(orphan2, '{"broken": true}', 'utf8');
       await fsPromises.writeFile(unrelated, '{"keep": true}', 'utf8');
+      await fsPromises.utimes(orphan1, oldTimestamp / 1000, oldTimestamp / 1000);
+      await fsPromises.utimes(orphan2, oldTimestamp / 1000, oldTimestamp / 1000);
       await fsPromises.writeFile(settingsFilePath, '{"theme": "light"}', 'utf8');
 
       await runtime.readSettingsFromDiskMigrated();
@@ -1364,8 +1495,8 @@ describe('settings runtime', () => {
       const files = await fsPromises.readdir(settingsDir);
       expect(files).toContain('settings.json');
       expect(files).toContain('other-file.json');
-      expect(files).not.toContain('settings.json.tmp-1234-11111-abc');
-      expect(files).not.toContain('settings.json.tmp-5678-22222-def');
+      expect(files).not.toContain(path.basename(orphan1));
+      expect(files).not.toContain(path.basename(orphan2));
     } finally {
       await cleanup();
     }
@@ -1481,6 +1612,32 @@ describe('settings runtime', () => {
 describe('settings runtime: preferences.json split', () => {
   const readJson = async (filePath) => JSON.parse(await fsPromises.readFile(filePath, 'utf8'));
 
+  it('publishes the initial preferences only once when startup readers overlap', async () => {
+    const readerCount = 7;
+    const initialReads = Promise.withResolvers();
+    let completedReads = 0;
+    const readFile = async (filePath, ...args) => {
+      try {
+        return await fsPromises.readFile(filePath, ...args);
+      } finally {
+        if (path.basename(filePath) === 'preferences.json') {
+          if (++completedReads === readerCount) initialReads.resolve();
+          await initialReads.promise;
+        }
+      }
+    };
+    const writeFile = vi.fn(fsPromises.writeFile);
+    const { runtime, tempRoot, cleanup } = await createRuntime({ fs: { ...fsPromises, readFile, writeFile } });
+    try {
+      const results = await Promise.all(Array.from({ length: readerCount }, () => runtime.readSettingsFromDisk()));
+      expect(results).toEqual(Array.from({ length: readerCount }, () => ({})));
+      expect(writeFile.mock.calls.filter(([file]) => file.includes('preferences.json.tmp-'))).toHaveLength(1);
+      expect(await readJson(path.join(tempRoot, 'preferences.json'))).toEqual({ version: 1, fields: {} });
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('seeds preferences.json from the profile keys of an existing settings.json and leaves that file intact', async () => {
     const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
     try {
@@ -1541,6 +1698,49 @@ describe('settings runtime: preferences.json split', () => {
     }
   });
 
+  it.each([
+    ['NUL bytes', '\0'.repeat(2048)],
+    ['nothing', ''],
+    ['whitespace', ' \r\n'],
+  ])('moves aside a preferences.json holding only %s, reseeds it and saves profile keys again', async (_label, blank) => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime({ mergePersistedSettings: (current, changes) => ({ ...current, ...changes }) });
+    try {
+      const preferencesPath = path.join(tempRoot, 'preferences.json');
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ projects: [], fontSize: 115 }));
+      await fsPromises.writeFile(preferencesPath, blank);
+
+      expect(await runtime.readSettingsFromDisk()).toMatchObject({ fontSize: 115 });
+      await runtime.persistSettings({ notifyOnCompletion: false });
+
+      expect((await readJson(preferencesPath)).fields).toMatchObject({ fontSize: { value: 115 }, notifyOnCompletion: { value: false } });
+      const [backup, ...others] = runtime.takeSetAsideSettingsFiles();
+      expect(others).toEqual([]);
+      expect(backup).toMatch(/^preferences\.json\.damaged-/);
+      expect(await fsPromises.readFile(path.join(tempRoot, backup), 'utf8')).toBe(blank);
+      expect(runtime.takeSetAsideSettingsFiles()).toEqual([]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('moves aside a settings.json holding only NUL bytes and saves again', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, '\0'.repeat(512));
+
+      await runtime.readSettingsFromDiskMigrated();
+      await runtime.persistSettings({ desktopKeepAwakeEnabled: true, fontSize: 120 });
+
+      expect(await readJson(settingsFilePath)).toMatchObject({ desktopKeepAwakeEnabled: true, fontSize: 120 });
+      const setAside = runtime.takeSetAsideSettingsFiles();
+      expect(setAside).toHaveLength(1);
+      expect(setAside[0]).toMatch(/^settings\.json\.damaged-/);
+      expect(await fsPromises.readdir(tempRoot)).toContain(setAside[0]);
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('treats an unreadable preferences.json as failure: no seed, no overwrite, profile writes refused, instance still served', async () => {
     const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
     try {
@@ -1557,6 +1757,107 @@ describe('settings runtime: preferences.json split', () => {
       expect(settings.desktopKeepAwakeEnabled).toBe(true);
       // The refused profile write must not land in the legacy copy either.
       expect(settings).not.toHaveProperty('fontSize');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps a copy of legacy profile values that an already seeded empty preferences.json hides', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
+    try {
+      const projectPath = path.join(tempRoot, 'project');
+      await fsPromises.mkdir(projectPath);
+      const legacy = { queueModeEnabled: false, fontSize: 120, approvedDirectories: ['/tmp'], projects: [{ id: 'legacy', path: projectPath }], activeProjectId: 'legacy' };
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify(legacy));
+      await fsPromises.writeFile(path.join(tempRoot, 'preferences.json'), JSON.stringify({ version: 1, fields: {} }));
+
+      const first = await runtime.readSettingsFromDiskMigrated();
+      expect(first.projects).toEqual([expect.objectContaining({ path: projectPath })]);
+      expect(first.fontSize).toBeUndefined();
+      await runtime.persistSettings({ lastDirectory: projectPath });
+
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([expect.objectContaining({ path: projectPath })]);
+      expect(await readJson(settingsFilePath)).not.toHaveProperty('fontSize');
+      const backup = await readJson(path.join(tempRoot, 'settings.legacy-profile.json'));
+      expect(backup).toMatchObject({ fontSize: 120, queueModeEnabled: false });
+      expect(backup).not.toHaveProperty('projects');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps a legacy global value that preferences.json holds only as a surface override', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ fontSize: 120, approvedDirectories: ['/tmp'] }));
+      await fsPromises.writeFile(path.join(tempRoot, 'preferences.json'), JSON.stringify({
+        version: 1,
+        fields: { fontSize: { updatedAt: 1, surfaces: { desktop: { value: 105, updatedAt: 1 } } } },
+      }));
+
+      await runtime.readSettingsFromDiskMigrated();
+      await runtime.persistSettings({ lastDirectory: '/tmp' });
+
+      expect(await readJson(path.join(tempRoot, 'settings.legacy-profile.json'))).toEqual({ fontSize: 120 });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps the legacy profile copy when its first write fails partway', async () => {
+    let failBackup = true;
+    const fs = {
+      ...fsPromises,
+      writeFile: async (target, data, options) => {
+        if (failBackup && String(target).includes('settings.legacy-profile.json')) {
+          failBackup = false;
+          await fsPromises.writeFile(target, String(data).slice(0, 5), options);
+          throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+        }
+        return fsPromises.writeFile(target, data, options);
+      },
+    };
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime({ fs });
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ fontSize: 120, approvedDirectories: ['/tmp'] }));
+      await fsPromises.writeFile(path.join(tempRoot, 'preferences.json'), JSON.stringify({ version: 1, fields: {} }));
+
+      await expect(runtime.persistSettings({ lastDirectory: '/tmp' })).rejects.toThrow('no space left');
+      expect(await readJson(settingsFilePath)).toHaveProperty('fontSize', 120);
+
+      await runtime.persistSettings({ lastDirectory: '/tmp' });
+      expect(await readJson(settingsFilePath)).not.toHaveProperty('fontSize');
+      expect(await readJson(path.join(tempRoot, 'settings.legacy-profile.json'))).toEqual({ fontSize: 120 });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('writes no legacy profile copy when settings.json seeds preferences.json', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
+    try {
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ fontSize: 120, approvedDirectories: ['/tmp'] }));
+      await runtime.readSettingsFromDiskMigrated();
+      await runtime.persistSettings({ fontSize: 110 });
+      expect(await runtime.readSettingsFromDisk()).toMatchObject({ fontSize: 110 });
+      await expect(fsPromises.access(path.join(tempRoot, 'settings.legacy-profile.json'))).rejects.toThrow();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('does not seed preferences.json while settings.json is unreadable, so its profile survives the repair', async () => {
+    const { runtime, settingsFilePath, tempRoot, cleanup } = await createRuntime();
+    try {
+      const preferencesPath = path.join(tempRoot, 'preferences.json');
+      await fsPromises.writeFile(settingsFilePath, '{ not json');
+
+      await runtime.readSettingsFromDisk();
+      await expect(fsPromises.access(preferencesPath)).rejects.toThrow();
+
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ fontSize: 110 }));
+      expect(await runtime.readSettingsFromDisk()).toMatchObject({ fontSize: 110 });
+      expect((await readJson(preferencesPath)).fields.fontSize.value).toBe(110);
     } finally {
       await cleanup();
     }
@@ -1653,6 +1954,8 @@ describe('settings runtime: notification templates', () => {
     error: { title: '', message: '' },
     question: { title: '', message: '' },
     subtask: { title: '', message: '' },
+    workDone: { title: '', message: '' },
+    waitingOnYou: { title: '', message: '' },
   };
   const legacySeed = {
     completion: { title: '{agent_name} is ready', message: '{model_name} completed the task' },
@@ -1667,6 +1970,7 @@ describe('settings runtime: notification templates', () => {
       await fsPromises.writeFile(settingsFilePath, JSON.stringify({ locale: 'zh-CN', notificationTemplates: legacySeed }));
       const settings = await runtime.readSettingsFromDiskMigrated();
       expect(settings.notificationTemplates).toEqual(emptyTemplates);
+      expect(settings).toMatchObject({ notifyOnWorkDone: false, notifyOnWaitingOnYou: false, notifyOnSubagentErrors: false });
     } finally {
       await cleanup();
     }
@@ -1674,16 +1978,19 @@ describe('settings runtime: notification templates', () => {
 
   it('keeps templates the user wrote', async () => {
     const custom = {
+      ...emptyTemplates,
       completion: { title: 'Fertig', message: '{last_message}' },
       error: { title: 'Fehler', message: '{last_message}' },
       question: { title: 'Eingabe', message: '{last_message}' },
       subtask: { title: 'Unteraufgabe fertig', message: '' },
+      waitingOnYou: { title: 'Deine Antwort wird benötigt', message: '{last_message}' },
     };
     const { runtime, settingsFilePath, cleanup } = await createRuntime();
     try {
-      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ notificationTemplates: custom }));
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ notificationTemplates: custom, notifyOnWaitingOnYou: true }));
       const settings = await runtime.readSettingsFromDiskMigrated();
       expect(settings.notificationTemplates).toEqual(custom);
+      expect(settings).toMatchObject({ notifyOnWorkDone: false, notifyOnWaitingOnYou: true });
     } finally {
       await cleanup();
     }
@@ -1702,6 +2009,477 @@ describe('settings runtime: notification templates', () => {
       });
     } finally {
       await cleanup();
+    }
+  });
+});
+
+describe('settings runtime with the real sanitizer', () => {
+  const createRealSanitizerRuntime = async (settingsFilePath, extra = {}, projectHelpers = {}) => {
+    const { createSettingsHelpers } = await import('./settings-helpers.js');
+    const sanitizeProjects = projectHelpers.sanitizeProjects ?? ((projects) => (Array.isArray(projects) ? projects : undefined));
+    const helpers = createSettingsHelpers({
+      normalizePathForPersistence: (value) => value,
+      normalizeDirectoryPath: (value) => value,
+      normalizeTunnelBootstrapTtlMs: (value) => value,
+      normalizeTunnelSessionTtlMs: (value) => value,
+      normalizeTunnelProvider: (value) => value,
+      normalizeTunnelMode: (value) => value,
+      normalizeOptionalPath: (value) => value,
+      normalizeManagedRemoteTunnelHostname: (value) => value,
+      normalizeManagedRemoteTunnelPresets: () => undefined,
+      normalizeManagedRemoteTunnelPresetTokens: () => undefined,
+      normalizeStringArray: (input) => (Array.isArray(input) ? input : []),
+      sanitizeModelRefs: () => undefined,
+      sanitizeSkillCatalogs: () => undefined,
+      sanitizeProjects,
+    });
+    return createSettingsRuntime({
+      fsPromises,
+      path,
+      crypto,
+      SETTINGS_FILE_PATH: settingsFilePath,
+      sanitizeProjects,
+      refreshCanonicalPaths: projectHelpers.refreshCanonicalPaths,
+      sanitizeSettingsUpdate: helpers.sanitizeSettingsUpdate,
+      mergePersistedSettings: helpers.mergePersistedSettings,
+      normalizeSettingsPaths: (settings) => ({ settings, changed: false }),
+      normalizeStringArray: (values) => (Array.isArray(values) ? values.filter((v) => typeof v === 'string') : []),
+      formatSettingsResponse: helpers.formatSettingsResponse,
+      resolveDirectoryCandidate: (value) => value,
+      normalizeManagedRemoteTunnelHostname: (value) => value,
+      normalizeManagedRemoteTunnelPresets: (value) => value,
+      normalizeManagedRemoteTunnelPresetTokens: (value) => value,
+      syncManagedRemoteTunnelConfigWithPresets: async () => {},
+      upsertManagedRemoteTunnelToken: async () => {},
+      ...extra,
+    });
+  };
+
+  it('removes a stored canonical project when a stale client sends a differently spelled path-derived id', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-project-path-remove-'));
+    try {
+      const canonical = new Map();
+      const canonicalPathOf = (value) => (value.startsWith('/tmp/') ? `/private${value}` : value);
+      const refreshCanonicalPaths = async (...documents) => {
+        for (const document of documents) {
+          const projects = Array.isArray(document?.projects) ? document.projects : [];
+          for (const entry of projects) {
+            if (!isRecord(entry) || !isString(entry.path)) continue;
+            canonical.set(entry.path, canonical.get(entry.path) ?? canonicalPathOf(entry.path));
+          }
+        }
+      };
+      const sanitizeProjects = (projects) => {
+        if (!Array.isArray(projects)) return undefined;
+        return projects.map((entry) => {
+          if (!isRecord(entry) || !isString(entry.path)) return entry;
+          const resolved = canonical.get(entry.path) ?? entry.path;
+          return resolved === entry.path ? entry : { ...entry, path: resolved };
+        });
+      };
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const runtime = await createRealSanitizerRuntime(settingsFilePath, {}, { sanitizeProjects, refreshCanonicalPaths });
+      const alphaPath = '/private/tmp/work/alpha';
+      const alphaId = createProjectIdFromPath(alphaPath);
+      const betaPath = '/work/beta';
+      const betaId = createProjectIdFromPath(betaPath);
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({
+        projects: [{ id: alphaId, path: alphaPath }, { id: betaId, path: betaPath }],
+        activeProjectId: alphaId,
+      }));
+      const saved = await runtime.persistSettings({ removedProjectIds: [createProjectIdFromPath('/tmp/work/alpha')] });
+      expect(saved.projects.map((entry) => entry.id)).toEqual([betaId]);
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8')).projects.map((entry) => entry.id)).toEqual([betaId]);
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('loads projects and allows subsequent saves when settings.json and preferences.json hold empty usage and effort maps', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-empty-usage-'));
+    try {
+      const projectPath = path.join(tempRoot, 'project');
+      await fsPromises.mkdir(projectPath);
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const preferencesFilePath = path.join(tempRoot, 'preferences.json');
+      const projectId = createProjectIdFromPath(projectPath);
+      const savedGroups = { openai: { customGroups: [{ id: 'g', label: 'G', models: ['gpt'], order: 0 }] } };
+
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({
+        projects: [{ id: projectId, path: projectPath }],
+        activeProjectId: projectId,
+        usageSelectedModels: {},
+      }));
+      await fsPromises.writeFile(preferencesFilePath, JSON.stringify({
+        version: 1,
+        fields: {
+          usageSelectedModels: { value: {}, updatedAt: 1 },
+          usageCollapsedFamilies: { value: {}, updatedAt: 1 },
+          usageExpandedFamilies: { value: { claude: ['sonnet'] }, updatedAt: 1 },
+          usageModelGroups: { value: savedGroups, updatedAt: 1 },
+          recentEfforts: { value: {}, updatedAt: 1 },
+          lastUsedEfforts: { value: {}, updatedAt: 1 },
+        },
+      }));
+
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+
+      const initial = await runtime.readSettingsFromDiskMigrated();
+      expect(initial.projects).toEqual([expect.objectContaining({ id: projectId, path: projectPath })]);
+
+      const malformed = await runtime.persistSettings({ usageExpandedFamilies: { claude: 42 } });
+      expect(malformed.usageExpandedFamilies).toEqual({ claude: ['sonnet'] });
+      const keptPreferences = JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8'));
+      expect(keptPreferences.fields.usageExpandedFamilies.value).toEqual({ claude: ['sonnet'] });
+      expect((await runtime.readSettingsFromDiskMigrated()).usageExpandedFamilies).toEqual({ claude: ['sonnet'] });
+
+      const malformedGroups = await runtime.persistSettings({ usageModelGroups: { anthropic: { customGroups: 42 } } });
+      expect(malformedGroups.usageModelGroups).toEqual(savedGroups);
+      expect(JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8')).fields.usageModelGroups.value).toEqual(savedGroups);
+
+      const saved = await runtime.persistSettings({ usageExpandedFamilies: { claude: [] } });
+      expect(saved.projects).toEqual([expect.objectContaining({ id: projectId, path: projectPath })]);
+      expect(saved.usageExpandedFamilies).toEqual({});
+
+      const storedPreferences = JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8'));
+      expect(storedPreferences.fields.usageExpandedFamilies.value).toEqual({});
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('clears a default model emptied by hand in settings.json and keeps saving other settings', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-cleared-model-'));
+    try {
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const preferencesFilePath = path.join(tempRoot, 'preferences.json');
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+      await runtime.persistSettings({ defaultModel: 'anthropic/claude-sonnet-4', defaultAgent: 'build', themeVariant: 'light' });
+
+      const edited = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ ...edited, defaultModel: '', defaultAgent: '  ' }));
+      await runtime.reconcileExternalSettings({ source: 'settings', changedKeys: ['defaultModel', 'defaultAgent'] });
+
+      const saved = await runtime.persistSettings({ themeVariant: 'dark' });
+      expect(saved.themeVariant).toBe('dark');
+      expect(saved).not.toHaveProperty('defaultModel');
+      expect(saved).not.toHaveProperty('defaultAgent');
+      const preferences = JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8'));
+      expect(preferences.fields).not.toHaveProperty('defaultModel');
+      expect(preferences.fields).not.toHaveProperty('defaultAgent');
+      expect(preferences.fields.themeVariant.value).toBe('dark');
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).not.toHaveProperty('defaultModel');
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('saves again over a preferences.json entry left without a value by an earlier hand-cleared setting', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-valueless-entry-'));
+    try {
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const preferencesFilePath = path.join(tempRoot, 'preferences.json');
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({ themeVariant: 'light', fallbackModel: 'openai/gpt-5' }));
+      await fsPromises.writeFile(preferencesFilePath, JSON.stringify({
+        version: 1,
+        fields: {
+          themeVariant: { value: 'light', updatedAt: 1 },
+          fallbackModel: { value: 'openai/gpt-5', updatedAt: 1 },
+          defaultModel: { updatedAt: 2 },
+        },
+      }));
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+
+      const saved = await runtime.persistSettings({ themeVariant: 'dark' });
+      expect(saved.themeVariant).toBe('dark');
+      expect(saved.fallbackModel).toBe('openai/gpt-5');
+      const preferences = JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8'));
+      expect(preferences.fields).toEqual({
+        themeVariant: { value: 'dark', updatedAt: expect.any(Number) },
+        fallbackModel: { value: 'openai/gpt-5', updatedAt: 1 },
+      });
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores a goal budget that rounds down to 0 and keeps saving settings', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-goal-budget-'));
+    try {
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+      await runtime.persistSettings({ sessionGoalDefaultBudget: 50_000 });
+
+      const ignored = await runtime.persistSettings({ sessionGoalDefaultBudget: 0.5 });
+      expect(ignored.sessionGoalDefaultBudget).toBe(50_000);
+      const saved = await runtime.persistSettings({ themeVariant: 'dark' });
+      expect(saved.themeVariant).toBe('dark');
+      expect(await runtime.readSettingsFromDisk()).toMatchObject({ themeVariant: 'dark', sessionGoalDefaultBudget: 50_000 });
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reads projects and keeps saving over a goal budget of 0.5 stored by an older VS Code extension', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-stored-goal-budget-'));
+    try {
+      const projectPath = path.join(tempRoot, 'project');
+      await fsPromises.mkdir(projectPath);
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const preferencesFilePath = path.join(tempRoot, 'preferences.json');
+      const projectId = createProjectIdFromPath(projectPath);
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({
+        projects: [{ id: projectId, path: projectPath }],
+        activeProjectId: projectId,
+        sessionGoalDefaultBudget: 0.5,
+      }));
+      await fsPromises.writeFile(preferencesFilePath, JSON.stringify({
+        version: 1,
+        fields: { sessionGoalDefaultBudget: { value: 0.5, updatedAt: 1 } },
+      }));
+      const project = expect.objectContaining({ id: projectId, path: projectPath });
+
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+      expect((await runtime.readSettingsFromDiskMigrated()).projects).toEqual([project]);
+      expect(await runtime.persistSettings({ themeVariant: 'dark' })).toMatchObject({ themeVariant: 'dark', projects: [project] });
+      const replaced = await runtime.persistSettings({ sessionGoalDefaultBudget: 75_000 });
+      expect(replaced).toMatchObject({ sessionGoalDefaultBudget: 75_000, themeVariant: 'dark', projects: [project] });
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8')).sessionGoalDefaultBudget).toBe(75_000);
+      expect(JSON.parse(await fsPromises.readFile(preferencesFilePath, 'utf8')).fields.sessionGoalDefaultBudget.value).toBe(75_000);
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('still refuses to overwrite a settings file that holds a goal budget of 0', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-zero-goal-budget-'));
+    try {
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const stored = JSON.stringify({ sessionGoalDefaultBudget: 0 });
+      await fsPromises.writeFile(settingsFilePath, stored);
+      const runtime = await createRealSanitizerRuntime(settingsFilePath);
+      await expect(runtime.persistSettings({ themeVariant: 'dark' })).rejects.toThrow('settings.json');
+      expect(await fsPromises.readFile(settingsFilePath, 'utf8')).toBe(stored);
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves symbolic links for settings.json and preferences.json across saves', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-symlink-'));
+    try {
+      const sharedDir = path.join(tempRoot, 'shared');
+      const localDir = path.join(tempRoot, 'local');
+      await fsPromises.mkdir(sharedDir, { recursive: true });
+      await fsPromises.mkdir(localDir, { recursive: true });
+
+      const sharedSettingsPath = path.join(sharedDir, 'settings.json');
+      const sharedPreferencesPath = path.join(sharedDir, 'preferences.json');
+      const localSettingsPath = path.join(localDir, 'settings.json');
+      const localPreferencesPath = path.join(localDir, 'preferences.json');
+
+      await fsPromises.writeFile(sharedSettingsPath, JSON.stringify({ themeVariant: 'light' }));
+      await fsPromises.writeFile(sharedPreferencesPath, JSON.stringify({
+        version: 1,
+        fields: { themeVariant: { value: 'light', updatedAt: 1 } },
+      }));
+
+      try {
+        await fsPromises.symlink(sharedSettingsPath, localSettingsPath, 'file');
+        await fsPromises.symlink(sharedPreferencesPath, localPreferencesPath, 'file');
+      } catch (error) {
+        if (error != null && Object(error) === error && error.code === 'EPERM') {
+          return;
+        }
+        throw error;
+      }
+
+      const runtime = await createRealSanitizerRuntime(localSettingsPath);
+      const saved = await runtime.persistSettings({ themeVariant: 'dark' });
+
+      expect(saved.themeVariant).toBe('dark');
+      expect((await fsPromises.lstat(localSettingsPath)).isSymbolicLink()).toBe(true);
+      expect((await fsPromises.lstat(localPreferencesPath)).isSymbolicLink()).toBe(true);
+      expect(JSON.parse(await fsPromises.readFile(sharedSettingsPath, 'utf8')).themeVariant).toBe('dark');
+      expect(JSON.parse(await fsPromises.readFile(sharedPreferencesPath, 'utf8')).fields.themeVariant.value).toBe('dark');
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('cleans abandoned temp files in the shared directory of symlinked settings files', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-symlink-cleanup-'));
+    try {
+      const sharedDir = path.join(tempRoot, 'shared');
+      const localDir = path.join(tempRoot, 'local');
+      await fsPromises.mkdir(sharedDir, { recursive: true });
+      await fsPromises.mkdir(localDir, { recursive: true });
+
+      const sharedSettingsPath = path.join(sharedDir, 'openchamber-settings.json');
+      const sharedPreferencesPath = path.join(sharedDir, 'openchamber-preferences.json');
+      const localSettingsPath = path.join(localDir, 'settings.json');
+      const localPreferencesPath = path.join(localDir, 'preferences.json');
+      const settingsText = JSON.stringify({ themeVariant: 'light' });
+      const preferencesText = JSON.stringify({
+        version: 1,
+        fields: { themeVariant: { value: 'light', updatedAt: 1 } },
+      });
+
+      await fsPromises.writeFile(sharedSettingsPath, settingsText);
+      await fsPromises.writeFile(sharedPreferencesPath, preferencesText);
+
+      try {
+        await fsPromises.symlink(sharedSettingsPath, localSettingsPath, 'file');
+        await fsPromises.symlink(sharedPreferencesPath, localPreferencesPath, 'file');
+      } catch (error) {
+        if (error != null && Object(error) === error && error.code === 'EPERM') {
+          return;
+        }
+        throw error;
+      }
+
+      const oldTimestamp = Date.now() - 120_000;
+      const abandonedSettingsTemp = path.join(sharedDir, `openchamber-settings.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174000`);
+      const abandonedPreferencesTemp = path.join(sharedDir, `openchamber-preferences.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174111`);
+      const manualBackup = path.join(sharedDir, 'openchamber-settings.json.tmp-manual-backup');
+      const wrongBasenameTemp = path.join(sharedDir, `settings.json.tmp-2147483647-${oldTimestamp}-123e4567-e89b-42d3-a456-426614174222`);
+      await Promise.all([abandonedSettingsTemp, abandonedPreferencesTemp, manualBackup, wrongBasenameTemp].map((file) => fsPromises.writeFile(file, '{"broken": true}')));
+      for (const file of [abandonedSettingsTemp, abandonedPreferencesTemp, manualBackup, wrongBasenameTemp]) {
+        await fsPromises.utimes(file, oldTimestamp / 1000, oldTimestamp / 1000);
+      }
+
+      const runtime = await createRealSanitizerRuntime(localSettingsPath);
+      await runtime.readSettingsFromDiskMigrated();
+
+      const files = await fsPromises.readdir(sharedDir);
+      expect(files).not.toContain(path.basename(abandonedSettingsTemp));
+      expect(files).not.toContain(path.basename(abandonedPreferencesTemp));
+      expect(files).toContain(path.basename(manualBackup));
+      expect(files).toContain(path.basename(wrongBasenameTemp));
+      expect((await fsPromises.lstat(localSettingsPath)).isSymbolicLink()).toBe(true);
+      expect((await fsPromises.lstat(localPreferencesPath)).isSymbolicLink()).toBe(true);
+      expect(await fsPromises.realpath(localSettingsPath)).toBe(await fsPromises.realpath(sharedSettingsPath));
+      expect(await fsPromises.realpath(localPreferencesPath)).toBe(await fsPromises.realpath(sharedPreferencesPath));
+      expect((await fsPromises.lstat(sharedSettingsPath)).isFile()).toBe(true);
+      expect((await fsPromises.lstat(sharedPreferencesPath)).isFile()).toBe(true);
+      expect(JSON.parse(await fsPromises.readFile(sharedSettingsPath, 'utf8')).themeVariant).toBe('light');
+      expect(JSON.parse(await fsPromises.readFile(sharedPreferencesPath, 'utf8')).fields.themeVariant.value).toBe('light');
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps projects added elsewhere through stale fold, reorder, rename, active, concurrent, and explicit remove saves', async () => {
+    const tempRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'oc-settings-project-merge-'));
+    const onProjectsChanged = vi.fn();
+    try {
+      const makeProject = async (name) => {
+        const dir = path.join(tempRoot, name);
+        await fsPromises.mkdir(dir);
+        return { id: createProjectIdFromPath(dir), path: dir, label: name };
+      };
+      const [alpha, beta, gamma, delta] = await Promise.all(['alpha', 'beta', 'gamma', 'delta'].map(makeProject));
+      const settingsFilePath = path.join(tempRoot, 'settings.json');
+      const runtime = await createRealSanitizerRuntime(settingsFilePath, { onProjectsChanged });
+
+      await runtime.persistSettings({ projects: [alpha, beta], activeProjectId: alpha.id });
+      await runtime.persistSettings({ projects: [alpha, beta, gamma], activeProjectId: gamma.id });
+
+      // Stale client B still holds [alpha, beta] and folds alpha, reorders, renames, and switches activeProjectId.
+      const afterFold = await runtime.persistSettings({
+        projects: [{ ...alpha, sidebarCollapsed: true }, beta],
+      });
+      expect(afterFold.projects.map((entry) => entry.label)).toEqual(['alpha', 'beta', 'gamma']);
+      expect(afterFold.projects[0].sidebarCollapsed).toBe(true);
+
+      const afterReorderAndRename = await runtime.persistSettings({
+        projects: [{ ...beta, label: 'Beta 2', labelSource: 'manual' }, { ...alpha, sidebarCollapsed: true }],
+        activeProjectId: beta.id,
+      });
+      expect(afterReorderAndRename.projects.map((entry) => entry.id)).toEqual([beta.id, alpha.id, gamma.id]);
+      expect(afterReorderAndRename.projects[0].label).toBe('Beta 2');
+      expect(afterReorderAndRename.activeProjectId).toBe(beta.id);
+
+      // Concurrent add (delta) and stale fold on alpha keep both.
+      await Promise.all([
+        runtime.persistSettings({ projects: [beta, alpha, gamma, delta] }),
+        runtime.persistSettings({ projects: [{ ...alpha, sidebarCollapsed: false }, beta] }),
+      ]);
+      const afterConcurrent = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(afterConcurrent.projects.map((entry) => entry.id).sort()).toEqual([alpha.id, beta.id, gamma.id, delta.id].sort());
+      expect(afterConcurrent.projects.find((entry) => entry.id === alpha.id)?.sidebarCollapsed).toBe(false);
+
+      // Stale client explicitly removes alpha while unaware of gamma and delta.
+      const afterStaleRemove = await runtime.persistSettings({
+        projects: [beta],
+        activeProjectId: beta.id,
+        removedProjectIds: [alpha.id],
+      });
+      expect(afterStaleRemove.projects.map((entry) => entry.id)).toEqual([beta.id, gamma.id, delta.id]);
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'))).not.toHaveProperty('removedProjectIds');
+
+      const staleSave = await runtime.persistSettings({ projects: [{ ...beta, label: 'Stale Beta edit' }, alpha] });
+      expect(staleSave.projects.map((entry) => entry.id)).toEqual([beta.id, gamma.id, delta.id]);
+      expect(staleSave.projects[0].label).toBe('Stale Beta edit');
+      const version = staleSave.projectMembershipRevision;
+      const readded = await runtime.persistSettings({
+        projects: [alpha],
+        projectAdditions: { [alpha.id]: version },
+      });
+      expect(readded.projects.find((entry) => entry.id === alpha.id)).toMatchObject({
+        path: alpha.path, membershipVersion: version,
+      });
+      const delayedRemoval = await runtime.persistSettings({
+        projects: [beta], removedProjectIds: [alpha.id], projectRemovals: { [alpha.id]: 0 },
+      });
+      expect(delayedRemoval.projects.some((entry) => entry.id === alpha.id)).toBe(true);
+      const legacyRemoval = await runtime.persistSettings({ removedProjectIds: [alpha.id] });
+      expect(legacyRemoval.projects.some((entry) => entry.id === alpha.id)).toBe(true);
+      const currentRemoval = await runtime.persistSettings({
+        removedProjectIds: [alpha.id], projectRemovals: { [alpha.id]: version },
+      });
+      expect(currentRemoval.projects.some((entry) => entry.id === alpha.id)).toBe(false);
+      const replayedAdd = await runtime.persistSettings({
+        projects: [alpha], projectAdditions: { [alpha.id]: version },
+      });
+      expect(replayedAdd.projects.some((entry) => entry.id === alpha.id)).toBe(false);
+      const membershipState = JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8'));
+      expect(membershipState.projectRemovalVersions[alpha.id]).toBe(version + 1);
+      expect(membershipState).not.toHaveProperty('projectAdditions');
+      expect(membershipState).not.toHaveProperty('projectRemovals');
+
+      // Removal-only save without a projects array still deletes, fires onProjectsChanged, and moves activeProjectId.
+      onProjectsChanged.mockClear();
+      const afterRemoveOnly = await runtime.persistSettings({ removedProjectIds: [beta.id] });
+      expect(afterRemoveOnly.projects.map((entry) => entry.id)).toEqual([gamma.id, delta.id]);
+      expect(afterRemoveOnly.activeProjectId).toBe(gamma.id);
+      expect(onProjectsChanged).toHaveBeenCalledTimes(1);
+
+      // Removing the remaining projects clears activeProjectId.
+      const afterRemoveLast = await runtime.persistSettings({
+        projects: [],
+        removedProjectIds: [gamma.id, delta.id],
+        lastDirectory: '',
+      });
+      expect(afterRemoveLast.projects).toEqual([]);
+      expect(afterRemoveLast.activeProjectId).toBeUndefined();
+
+      // Removing a project whose on-disk settings.json still holds an unmigrated legacy ID deletes it on the first try.
+      await fsPromises.writeFile(settingsFilePath, JSON.stringify({
+        projects: [{ id: 'legacy-alpha', path: alpha.path, label: 'alpha' }, beta],
+        activeProjectId: 'legacy-alpha',
+      }));
+      await runtime.reconcileExternalSettings({ source: 'settings', changedKeys: ['projects', 'activeProjectId'] });
+      const afterRemoveLegacy = await runtime.persistSettings({
+        projects: [beta],
+        activeProjectId: beta.id,
+        removedProjectIds: [alpha.id],
+      });
+      expect(afterRemoveLegacy.projects.map((entry) => entry.id)).toEqual([beta.id]);
+      expect(JSON.parse(await fsPromises.readFile(settingsFilePath, 'utf8')).projects.map((entry) => entry.id)).toEqual([beta.id]);
+
+    } finally {
+      await fsPromises.rm(tempRoot, { recursive: true, force: true });
     }
   });
 });

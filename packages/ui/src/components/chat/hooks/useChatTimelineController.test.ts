@@ -102,13 +102,18 @@ describe('loadHistoryUntilMessage', () => {
     const renderHarness = (options: {
         pages: ChatMessageEntry[][];
         complete?: boolean;
+        initialLoading?: boolean;
         hasMessageRow?: (messageId: string, messages: ChatMessageEntry[]) => boolean;
+        failFirst?: boolean;
     }) => {
         const dom = installMinimalDom();
         Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', { configurable: true, writable: true, value: false });
         const root = createRoot(dom.container);
         let messages: ChatMessageEntry[] = [userMessage('msg_9', 9)];
         let calls = 0;
+        let attempts = 0;
+        let onDrawn: (() => void) | undefined;
+        let initialLoading = options.initialLoading === true;
         let controller!: UseChatTimelineControllerResult;
         const { hasMessageRow } = options;
         // SAFETY: the history search reads only `hasMessageRow` from the list.
@@ -120,9 +125,13 @@ describe('loadHistoryUntilMessage', () => {
         const Harness = () => {
             controller = useChatTimelineController({
                 sessionId: 'session', sessionKey: 'runtime\n/repo\nsession', messages,
-                historyMeta: { limit: messages.length, complete: options.complete === true, loading: false },
+                historyMeta: initialLoading
+                    ? { limit: messages.length, complete: true, loading: true }
+                    : { limit: messages.length, complete: options.complete === true, loading: false },
                 scrollRef: { current: null }, messageListRef, isPinned: true, showScrollButton: false,
                 loadMoreMessages: async () => {
+                    attempts += 1;
+                    if (options.failFirst && attempts === 1) return;
                     const page = options.pages[calls] ?? [];
                     calls += 1;
                     messages = [...page, ...messages];
@@ -130,12 +139,22 @@ describe('loadHistoryUntilMessage', () => {
                 },
                 goToBottom: () => undefined, releaseAutoFollow: () => undefined,
             });
+            React.useLayoutEffect(() => { onDrawn?.(); });
             return null;
         };
         root.render(React.createElement(Harness));
         return {
             get controller() { return controller; },
             get calls() { return calls; },
+            rerender: () => new Promise<void>((resolve) => {
+                onDrawn = resolve;
+                messages = [...messages];
+                root.render(React.createElement(Harness));
+            }),
+            finishInitialLoad: () => {
+                initialLoading = false;
+                root.render(React.createElement(Harness));
+            },
             ready: () => new Promise((resolve) => setTimeout(resolve, 20)),
             dispose: () => {
                 root.unmount();
@@ -175,12 +194,82 @@ describe('loadHistoryUntilMessage', () => {
         }
     });
 
+    test('a row drawn after the render wait is found without another page', async () => {
+        let checks = 0;
+        const harness = renderHarness({ pages: [], failFirst: true, hasMessageRow: () => (checks += 1) > 2 });
+        try {
+            await harness.ready();
+            expect(await harness.controller.loadHistoryUntilMessage('msg_1', { maxBatches: 3 })).toBe(true);
+            expect(harness.calls).toBe(0);
+        } finally {
+            harness.dispose();
+        }
+    });
+
+    test('a page that failed to load is asked for again', async () => {
+        const harness = renderHarness({ pages: [[userMessage('msg_1', 1)]], failFirst: true });
+        try {
+            await harness.ready();
+            expect(await harness.controller.loadHistoryUntilMessage('msg_1', { maxBatches: 3 })).toBe(true);
+            expect(harness.calls).toBe(1);
+        } finally {
+            harness.dispose();
+        }
+    });
+
+    test('many renders while the first page loads do not end the search', async () => {
+        const harness = renderHarness({ pages: [[userMessage('msg_1', 1)]], initialLoading: true });
+        try {
+            await harness.ready();
+            const request = harness.controller.loadHistoryUntilMessage('msg_1', { maxBatches: 3 });
+            for (let index = 0; index < 60; index += 1) {
+                await harness.rerender();
+            }
+            harness.finishInitialLoad();
+            expect(await request).toBe(true);
+        } finally {
+            harness.dispose();
+        }
+    });
+
     test('gives up after the batch limit when the message never arrives', async () => {
         const harness = renderHarness({ pages: [[userMessage('msg_5', 5)], [userMessage('msg_4', 4)], [userMessage('msg_3', 3)], [userMessage('msg_2', 2)]] });
         try {
             await harness.ready();
             expect(await harness.controller.loadHistoryUntilMessage('reverted', { maxBatches: 3 })).toBe(false);
             expect(harness.calls).toBe(3);
+        } finally {
+            harness.dispose();
+        }
+    });
+
+    test('waits for the first history page before treating cached rows as complete', async () => {
+        const harness = renderHarness({ pages: [[userMessage('msg_1', 1)]], initialLoading: true });
+        try {
+            await harness.ready();
+            const request = harness.controller.loadHistoryUntilMessage('msg_1', { maxBatches: Number.POSITIVE_INFINITY });
+            await harness.ready();
+            expect(harness.calls).toBe(0);
+            harness.finishInitialLoad();
+            expect(await request).toBe(true);
+            expect(harness.calls).toBe(1);
+        } finally {
+            harness.dispose();
+        }
+    });
+
+    test('stops paging once a newer navigation has replaced the search', async () => {
+        const harness = renderHarness({ pages: [[userMessage('msg_5', 5)], [userMessage('msg_1', 1)]] });
+        try {
+            await harness.ready();
+            let current = true;
+            const request = harness.controller.loadHistoryUntilMessage('msg_1', {
+                maxBatches: Number.POSITIVE_INFINITY,
+                shouldContinue: () => current,
+            });
+            current = false;
+            expect(await request).toBe(false);
+            expect(harness.calls).toBe(1);
         } finally {
             harness.dispose();
         }
@@ -218,10 +307,8 @@ describe('useChatTimelineController identity lifecycle', () => {
         let messages: ChatMessageEntry[] = [{ info: { id: 'new', sessionID: 'session', role: 'user', time: { created: 3 } }, parts: [] }];
         let controller!: UseChatTimelineControllerResult;
         const list: MessageListHandle = {
-            resolveUiPageMessageId: (messageId) => messageId,
-            scrollToUiPageRow: () => false,
             captureViewportAnchor: () => null, restoreViewportAnchor: () => false, alignViewportAnchor: () => 'missing',
-            hasMessageRow: () => false,
+            unreadReplyStart: () => null, hasMessageRow: () => false,
             isHistoryVirtualized: () => false, scrollToTurnId: () => false, scrollToMessageId: () => false,
             holdViewportAnchor: () => {}, scrollToBottom: () => {},
         };

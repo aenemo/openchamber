@@ -12,7 +12,8 @@ import { HoverTooltip } from '@/components/ui/row-tooltip';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { readBrowserAnnotationPrompt, withoutBrowserAnnotationComment, withoutBrowserAnnotationScreenshot } from '@/lib/browser/annotationPrompt';
 import { legacyChatQuoteAnchor } from '@/lib/chatQuoteAnchor';
-import { quoteDisplayText } from '@/lib/messages/quoteDisplayText';
+import { chatQuoteExcerpt, quoteDisplayText } from '@/lib/messages/quoteDisplayText';
+import { ChatQuoteBody } from '../../ChatQuoteBody';
 import { fileWithDiffCommentOrigin } from '@/lib/diffCommentOrigin';
 import { useI18n } from '@/lib/i18n';
 import { getRuntimeKey } from '@/lib/runtime-switch';
@@ -26,13 +27,16 @@ import { isWholeFileComment } from '@/components/comments/wholeFileComment';
 import {
     EMPTY_INLINE_COMMENT_DRAFTS,
     getInlineCommentDraftKey,
+    isUnresolvedDiffDraft,
     useInlineCommentDraftStore,
     type InlineCommentDraft,
     type InlineCommentDraftTarget,
 } from '@/stores/useInlineCommentDraftStore';
+import { usePublishedChatQuoteMarks } from '@/hooks/usePublishedChatQuoteMarks';
 import { useInputStore } from '@/sync/input-store';
 import { useChatQuoteHighlightApi, type ChatQuoteMark } from '../../hooks/chatQuoteHighlightStore';
 import { withAttachmentChips } from '../../message/parts/attachmentCitationChips';
+import { ChatQuoteNumberCapsule } from '../../message/parts/ChatQuoteNumberCapsule';
 import { useMobileCommentComposerController } from '../comment/MobileCommentComposerContext';
 import { foldContextRows } from './contextRowFold';
 import { useRevealOnOpen } from './useRevealOnOpen';
@@ -59,6 +63,8 @@ type RowView = {
     title: string;
     snippet: string;
     quote: string;
+    quoteContent?: React.ReactNode;
+    quoteDir?: 'ltr' | 'rtl' | 'auto';
     mono: boolean;
     comment: string;
     editable: boolean;
@@ -97,7 +103,8 @@ const DraftRow: React.FC<{
     attachmentFilenames: readonly string[];
     onOpenScreenshot: (() => void) | null;
     onRemoveScreenshot: () => void;
-}> = ({ draft, view, open, editsInPlace, phoneLayout, onToggle, onClose, onRemove, onSaveComment, composing, onComposeText, onComposeFinish, onComposeCancel, onFocusQuote, onRevealQuote, onOpenSource, openSourceLabel, attachmentFilenames, onOpenScreenshot, onRemoveScreenshot }) => {
+    quoteNumber: number | null;
+}> = ({ draft, view, open, editsInPlace, phoneLayout, onToggle, onClose, onRemove, onSaveComment, composing, onComposeText, onComposeFinish, onComposeCancel, onFocusQuote, onRevealQuote, onOpenSource, openSourceLabel, attachmentFilenames, onOpenScreenshot, onRemoveScreenshot, quoteNumber }) => {
     const { t } = useI18n();
     const [typedText, setTypedText] = React.useState<string | null>(null);
     const editText = typedText ?? view.comment;
@@ -230,7 +237,7 @@ const DraftRow: React.FC<{
         const hasComment = view.comment.trim().length > 0;
         return (
             <div
-                className="group/row flex h-7 min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 text-sm hover:bg-interactive-hover pointer-coarse:h-9"
+                className="group/row flex h-7 min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 typography-meta hover:bg-interactive-hover pointer-coarse:h-9"
                 role="button"
                 tabIndex={0}
                 aria-expanded={false}
@@ -239,8 +246,9 @@ const DraftRow: React.FC<{
                 onKeyDown={handleRowKeyDown}
                 {...focusHandlers}
             >
+                {quoteNumber !== null ? <ChatQuoteNumberCapsule number={quoteNumber} /> : null}
                 <span aria-hidden="true" className="h-4 w-[3px] shrink-0 rounded-full bg-primary/45" />
-                <Icon name={view.icon} className={cn('h-3.5 w-3.5 shrink-0 text-muted-foreground', view.iconClassName)} />
+                {quoteNumber === null ? <Icon name={view.icon} className={cn('h-3.5 w-3.5 shrink-0 text-muted-foreground', view.iconClassName)} /> : null}
                 {phoneLayout && onOpenSource ? (
                     <button
                         type="button"
@@ -313,7 +321,9 @@ const DraftRow: React.FC<{
                     else onToggle();
                 }}
             >
-                <Icon name={view.icon} className={cn('ms-1.5 h-3.5 w-3.5 shrink-0', view.iconClassName)} />
+                {quoteNumber !== null
+                    ? <ChatQuoteNumberCapsule number={quoteNumber} className="ms-1.5" />
+                    : <Icon name={view.icon} className={cn('ms-1.5 h-3.5 w-3.5 shrink-0', view.iconClassName)} />}
                 {onOpenSource ? (
                     <button
                         type="button"
@@ -337,18 +347,18 @@ const DraftRow: React.FC<{
             </div>
             {view.quote.trim() ? (
                 <div
-                    dir="auto"
+                    dir={view.quoteDir ?? 'auto'}
                     className={cn(
                         'mx-1.5 mt-1 max-h-60 overflow-y-auto whitespace-pre-wrap break-words text-muted-foreground',
                         QUOTE_BAR_CLASS,
-                        view.mono ? 'font-mono text-xs leading-5' : 'text-sm',
+                        view.mono ? 'font-mono text-xs leading-5' : 'typography-meta',
                         onRevealQuote && 'cursor-pointer hover:text-foreground',
                     )}
                     onPointerDown={keepEditorFocus}
                     onClick={onRevealQuote ?? undefined}
                     title={onRevealQuote ? t('chat.message.context.showQuoteSource') : undefined}
                 >
-                    {view.quote}
+                    {view.quoteContent ?? view.quote}
                 </div>
             ) : null}
             {onOpenScreenshot && draft.screenshot ? (
@@ -392,11 +402,11 @@ const DraftRow: React.FC<{
                         imagePaste={imagePaste}
                         placeholder={t('chat.textSelection.comment.placeholder')}
                         aria-label={view.title}
-                        className="text-sm leading-5 text-foreground"
+                        className="typography-meta leading-5 text-foreground"
                     />
                 </div>
             ) : view.comment.trim() ? (
-                <div dir="auto" className="mx-1.5 mt-1.5 whitespace-pre-wrap break-words text-sm text-foreground">
+                <div dir="auto" className="mx-1.5 mt-1.5 whitespace-pre-wrap break-words typography-meta text-foreground">
                     {withAttachmentChips(view.comment, attachmentFilenames, `row-${draft.id}`)}
                 </div>
             ) : null}
@@ -418,7 +428,6 @@ function ComposerContextRowsView({ draftTarget, isMobile, onOpenAttachment, surf
     const removeDraft = useInlineCommentDraftStore((state) => state.removeDraft);
     const updateDraft = useInlineCommentDraftStore((state) => state.updateDraft);
     const quoteHighlights = useChatQuoteHighlightApi();
-    const quotePublisher = React.useId();
     const attachedFiles = useInputStore((state) => state.attachedFiles);
     const removeAttachedFile = useInputStore((state) => state.removeAttachedFile);
     const attachmentFilenames = React.useMemo(() => attachedFiles.map((file) => file.filename), [attachedFiles]);
@@ -439,11 +448,14 @@ function ComposerContextRowsView({ draftTarget, isMobile, onOpenAttachment, surf
         switch (draft.source) {
             case 'chat-quote': {
                 const quote = quoteDisplayText(draft.code);
+                const excerpt = chatQuoteExcerpt(draft.code, draft.anchor);
                 return {
                     icon: 'chat-1',
                     title: t('chat.message.context.chatQuote'),
                     snippet: firstLine(quote),
                     quote,
+                    quoteContent: <ChatQuoteBody excerpt={excerpt} />,
+                    quoteDir: excerpt.dir ?? 'auto',
                     mono: false,
                     comment: draft.text,
                     editable: true,
@@ -503,26 +515,28 @@ function ComposerContextRowsView({ draftTarget, isMobile, onOpenAttachment, surf
         }
     }, [t, termOf]);
 
-    const quoteMarks = React.useMemo<ChatQuoteMark[]>(() => {
-        if (!draftTarget) return [];
-        return drafts.flatMap((draft) => (
-            draft.source === 'chat-quote' && draft.fileLabel
-                ? [{
-                    id: draft.id,
-                    messageId: draft.fileLabel,
-                    anchor: draft.anchor ?? legacyChatQuoteAnchor(draft.code),
-                    comment: draft.text,
-                    updateComment: (text: string) => updateDraft(draftTarget, draft.id, { text }),
-                    remove: () => removeDraft(draftTarget, draft.id),
-                }]
-                : []
-        ));
-    }, [draftTarget, drafts, removeDraft, updateDraft]);
-    React.useEffect(() => {
-        if (!quoteHighlights) return;
-        quoteHighlights.publishMarks(quotePublisher, quoteMarks);
-        return () => quoteHighlights.publishMarks(quotePublisher, []);
-    }, [quoteHighlights, quoteMarks, quotePublisher]);
+    const { quoteNumbers, quoteMarks } = React.useMemo(() => {
+        const numbers = new Map<string, number>();
+        const marks: ChatQuoteMark[] = [];
+        if (!draftTarget || !quoteHighlights) return { quoteNumbers: numbers, quoteMarks: marks };
+        for (const draft of drafts) {
+            if (draft.source !== 'chat-quote' || !draft.fileLabel) continue;
+            const number = marks.length + 1;
+            numbers.set(draft.id, number);
+            marks.push({
+                id: draft.id,
+                messageId: draft.fileLabel,
+                anchor: draft.anchor ?? legacyChatQuoteAnchor(draft.code),
+                comment: draft.text,
+                number,
+                readOnly: false,
+                updateComment: (text: string) => updateDraft(draftTarget, draft.id, { text }),
+                remove: () => removeDraft(draftTarget, draft.id),
+            });
+        }
+        return { quoteNumbers: numbers, quoteMarks: marks };
+    }, [draftTarget, drafts, quoteHighlights, removeDraft, updateDraft]);
+    usePublishedChatQuoteMarks(quoteHighlights, quoteMarks);
 
     const composingDraftId = surfaceActive
         ? drafts.filter((draft) => draft.composing).at(-1)?.id ?? null
@@ -630,10 +644,11 @@ function ComposerContextRowsView({ draftTarget, isMobile, onOpenAttachment, surf
                 onRevealQuote={revealable
                     ? () => quoteHighlights.reveal(draft.fileLabel, draft.anchor ?? legacyChatQuoteAnchor(draft.code))
                     : null}
-                onOpenSource={openCommentSource.canOpen(draft) ? () => openCommentSource.open(draft) : null}
+                onOpenSource={!isUnresolvedDiffDraft(draft) && openCommentSource.canOpen(draft) ? () => openCommentSource.open(draft) : null}
                 openSourceLabel={t(opensDiff(draft.origin) ? 'chat.toolPart.openFileDiff' : 'chat.toolPart.openFile')}
                 attachmentFilenames={attachmentFilenames}
                 onOpenScreenshot={draft.screenshot && attachmentFilenames.includes(draft.screenshot) ? () => onOpenAttachment(draft.screenshot ?? '') : null}
+                quoteNumber={quoteNumbers.get(draft.id) ?? null}
             />
         );
     });

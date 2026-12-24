@@ -1,13 +1,13 @@
 import React from 'react';
 import { Icon } from '@/components/icon/Icon';
-import { Spinner } from '@/components/ui/spinner';
+import { ProgressGlyph } from '@/components/ui/progress-glyph';
 import type { IconName } from '@/components/icon/icons';
 import { useI18n } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
 import { cn } from '@/lib/utils';
 
-type SessionActivityIndicatorState = 'running' | 'workflow' | 'subagent' | 'shell' | 'image' | 'pullRequest' | 'extensionWait' | 'unread';
+type SessionActivityIndicatorState = 'running' | 'workflow' | 'subagent' | 'shell' | 'image' | 'video' | 'pullRequest' | 'extensionWait' | 'failed' | 'unread';
 
 const PRESENTATION = {
   running: { icon: 'circle', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.active' },
@@ -15,8 +15,10 @@ const PRESENTATION = {
   subagent: { icon: 'robot-2', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.backgroundSubagent' },
   shell: { icon: 'terminal', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.backgroundCommand' },
   image: { icon: 'image', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.backgroundImage' },
+  video: { icon: 'file-video', colorClass: 'text-status-info', labelKey: 'chat.video.generating' },
   pullRequest: { icon: 'circle', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.waitingOnPullRequest' },
   extensionWait: { icon: 'timer', colorClass: 'text-status-info', labelKey: 'sessions.sidebar.session.status.waitingOnExtension' },
+  failed: { icon: 'error-warning', colorClass: 'text-status-error', labelKey: 'sessions.sidebar.session.status.failed' },
   unread: { icon: 'checkbox-circle', colorClass: 'text-status-success', labelKey: 'sessions.sidebar.session.status.unread' },
 } as const satisfies Record<SessionActivityIndicatorState, { icon: IconName; colorClass: string; labelKey: string }>;
 
@@ -30,7 +32,7 @@ export const SessionActivityIndicator: React.FC<{
   const animated = useSessionDisplayStore((s) => s.animatedActivityIndicators);
   const presentation = PRESENTATION[state];
   const label = t(presentation.labelKey);
-  const running = state !== 'unread';
+  const running = state !== 'unread' && state !== 'failed';
 
   const mark = (
     <span
@@ -39,8 +41,8 @@ export const SessionActivityIndicator: React.FC<{
       title={tooltip ? undefined : label}
       data-session-activity-indicator={state}
     >
-      {running && animated ? (
-        <Spinner className="h-3 w-3 text-status-info" />
+      {running && animated && state !== 'video' ? (
+        <ProgressGlyph state={state} className="text-status-info" />
       ) : (
         <Icon
           name={presentation.icon}

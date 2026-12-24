@@ -4,7 +4,7 @@ import { ContextMenuContent } from '@/components/ui/context-menu';
 import { MoveSessionDialog } from '@/components/session/MoveSessionDialog';
 import type { Session } from '@/lib/opencode/model';
 import { useSessionUIStore } from '@/sync/session-ui-store';
-import type { SessionNode } from '../types';
+import type { SessionNode, WorktreePin } from '../types';
 import type { StartSessionWorktreeMenuLoadResult } from '../sessionWorktreeMenu';
 import type { WorktreeMetadata } from '@/types/worktree';
 import { SessionActionsMenuItems } from './SessionActionsMenuItems';
@@ -22,7 +22,9 @@ type SessionRowMenusInput = {
   contextMenuInstanceKey: string | null;
   archivedBucket: boolean;
   isPinnedSession: boolean;
+  worktreePin?: WorktreePin;
   canTrackWork: boolean;
+  pinBlocksWork: boolean;
   isInWork: boolean;
   toggleWork: () => void;
   projectId?: string | null;
@@ -56,7 +58,9 @@ export function useSessionRowMenus({
   contextMenuInstanceKey,
   archivedBucket,
   isPinnedSession,
+  worktreePin,
   canTrackWork,
+  pinBlocksWork,
   isInWork,
   toggleWork,
   projectId,
@@ -113,9 +117,10 @@ export function useSessionRowMenus({
       directory={sessionDirectory}
       open={isSessionMenuOpen}
       slots={slots}
-      archived={archivedBucket}
+      archived={archivedBucket && Boolean(session.time?.archived)}
       pinned={isPinnedSession}
-      work={canTrackWork ? { inWork: isInWork, toggle: toggleWork } : null}
+      worktreePin={worktreePin}
+      work={canTrackWork ? { inWork: isInWork, toggle: toggleWork } : pinBlocksWork ? 'blocked-by-pin' : null}
       projectId={projectId ?? null}
       currentWorktree={currentWorktreeMetadata}
       descendants={collectNodeDescendantSessions(node)}
@@ -136,7 +141,7 @@ export function useSessionRowMenus({
       onExport={() => sessionExport.requestExport(session, sessionDirectory, node)}
       onMoveSession={() => setMoveDialogOpen(true)}
       onArchive={() => handleDeleteSession(session, { archivedBucket })}
-      onRestore={archivedBucket ? () => handleRestoreSession(session) : null}
+      onRestore={archivedBucket && session.time?.archived ? () => handleRestoreSession(session) : null}
       onDelete={() => handleDeleteSession(session, { archivedBucket, hardDelete: true })}
     />
   );

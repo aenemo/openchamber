@@ -3,6 +3,8 @@ import React from 'react';
 
 import { isCapacitorApp, isIPadDevice } from '@/lib/platform';
 import type { ComposerEditorHandle } from '../editor/ComposerEditor';
+import { getPinnedComposerVisibleHeight } from '../editor/heightLimit';
+import { MOBILE_COMPOSER_BOUND_GAP_PX } from '../input/composerInputLimits';
 
 const isAndroidBrowser = (): boolean => /Android/i.test(navigator.userAgent);
 
@@ -66,9 +68,10 @@ function createPinTracker(measure: () => boolean): PinTracker {
     return { wake, stop };
 }
 
-function listenForPinMoves(form: HTMLFormElement, vv: VisualViewport, wake: () => void): () => void {
+function listenForPinMoves(form: HTMLFormElement, vv: VisualViewport, wake: () => void, slot?: Element): () => void {
     const resize = new ResizeObserver(wake);
     resize.observe(form);
+    if (slot) resize.observe(slot);
     form.addEventListener('focusin', wake);
     form.addEventListener('pointerdown', wake);
     vv.addEventListener('resize', wake);
@@ -81,6 +84,59 @@ function listenForPinMoves(form: HTMLFormElement, vv: VisualViewport, wake: () =
         vv.removeEventListener('resize', wake);
         vv.removeEventListener('scroll', wake);
         window.removeEventListener('resize', wake);
+    };
+}
+
+const MIN_ROWS_HEIGHT_PX = 44;
+
+interface RowsBound {
+    apply: (form: HTMLFormElement, editor: ComposerEditorHandle | null) => boolean;
+    release: () => void;
+}
+
+function createRowsBound(vv: VisualViewport): RowsBound {
+    let rows: HTMLElement | null = null;
+    let boundEditor: ComposerEditorHandle | null = null;
+    let lastVisible: number | undefined;
+    let lastBesideEditor: number | undefined;
+
+    const releaseRows = () => {
+        if (!rows) return;
+        rows.style.maxHeight = '';
+        rows.style.overflowY = '';
+        rows = null;
+    };
+    return {
+        apply: (form, editor) => {
+            const next = form.querySelector<HTMLElement>('[data-composer-rows]');
+            if (next !== rows) releaseRows();
+            rows = next;
+            const scroller = editor?.getScrollDOM();
+            if (!rows || !editor || !scroller) return false;
+
+            const visible = getPinnedComposerVisibleHeight({
+                viewportTop: vv.offsetTop,
+                viewportHeight: vv.height,
+                layoutHeight: document.documentElement.clientHeight,
+                boundTop: form.closest('[data-composer-bound]')?.getBoundingClientRect().top,
+            });
+            const rowsHeight = Math.max(MIN_ROWS_HEIGHT_PX, Math.floor(visible - (form.offsetHeight - rows.offsetHeight)));
+            const besideEditor = rows.scrollHeight - scroller.offsetHeight;
+            const maxHeight = `${rowsHeight}px`;
+            const changed = visible !== lastVisible || besideEditor !== lastBesideEditor || rows.style.maxHeight !== maxHeight;
+            lastVisible = visible;
+            lastBesideEditor = besideEditor;
+            rows.style.maxHeight = maxHeight;
+            rows.style.overflowY = 'auto';
+            boundEditor = editor;
+            editor.setHeightBound(rowsHeight - besideEditor - MOBILE_COMPOSER_BOUND_GAP_PX);
+            if (changed) editor.revealCaret();
+            return true;
+        },
+        release: () => {
+            releaseRows();
+            boundEditor?.setHeightBound(null);
+        },
     };
 }
 
@@ -135,34 +191,63 @@ export function useMobileViewportPin(options: MobileViewportPinOptions): void {
         if (!isDraftScreen && !isAndroidBrowser()) return;
         const vv = window.visualViewport;
         const form = formRef.current;
-        if (!vv || !form) return;
+        const slot = form?.closest('[data-composer-slot]');
+        if (!vv || !form || !slot) return;
+        const welcome = isDraftScreen ? slot.parentElement?.querySelector<HTMLElement>('.oc-draft-center') : null;
 
-        const rect = form.getBoundingClientRect();
-        form.style.position = 'fixed';
-        form.style.left = `${Math.floor(rect.left)}px`;
-        form.style.width = `${Math.floor(rect.width)}px`;
-        form.style.zIndex = '40';
-        form.style.background = 'var(--background)';
-
+        let lastLeft: number | undefined;
+        let lastWidth: number | undefined;
         let lastTop = Number.NaN;
+        const rowsBound = isAndroidBrowser() ? createRowsBound(vv) : null;
         const tracker = createPinTracker(() => {
+            const rect = slot.getBoundingClientRect();
+            const vvLeft = vv.offsetLeft;
+            const left = Math.ceil(Math.max(rect.left, vvLeft));
+            const width = Math.floor(Math.min(rect.right, vvLeft + vv.width)) - left;
+            const hasBounds = width > 0;
+            const pinning = lastWidth === undefined;
+            if (pinning && !hasBounds) return false;
+
             const layoutBottom = document.documentElement.clientHeight;
             const vvBottom = vv.offsetTop + vv.height;
-            const top = Math.max(0, Math.floor(Math.min(vvBottom, layoutBottom) - form.offsetHeight));
+            if (pinning) {
+                form.style.position = 'fixed';
+                form.style.zIndex = '40';
+                form.style.background = 'var(--background)';
+            }
+            if (hasBounds) {
+                if (left !== lastLeft) {
+                    lastLeft = left;
+                    form.style.left = `${left}px`;
+                }
+                if (width !== lastWidth) {
+                    lastWidth = width;
+                    form.style.width = `${width}px`;
+                }
+            }
+            const bounded = rowsBound?.apply(form, editorRef.current) ?? false;
+            const bottomAligned = Math.floor(Math.min(vvBottom, layoutBottom) - form.offsetHeight);
+            const top = bounded ? bottomAligned : Math.max(0, bottomAligned);
             if (top === lastTop) return false;
             lastTop = top;
+            if (welcome) {
+                const available = Math.max(0, top - welcome.getBoundingClientRect().top);
+                welcome.style.maxHeight = `${available}px`;
+            }
             form.style.top = `${top}px`;
             return true;
         });
-        const stopListening = listenForPinMoves(form, vv, tracker.wake);
+        const stopListening = listenForPinMoves(form, vv, tracker.wake, slot);
         tracker.wake();
 
         return () => {
             stopListening();
             tracker.stop();
-            releaseForm(form);
+            rowsBound?.release();
+            if (welcome) welcome.style.maxHeight = '';
+            if (lastWidth !== undefined) releaseForm(form);
         };
-    }, [formRef, isDraftScreen, isFocused, isFullscreen, isMobile]);
+    }, [editorRef, formRef, isDraftScreen, isFocused, isFullscreen, isMobile]);
 
     React.useLayoutEffect(() => {
         if (isCapacitorApp() || !isIPadHomeScreenApp()) return;

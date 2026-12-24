@@ -1,4 +1,4 @@
-
+import type { OpenchamberNotification } from "@/lib/notifications/notificationShapes"
 import type { OpenCodeEvent } from "@opencode/client"
 import type { WorkflowRun } from "@/lib/workflows/model"
 import {
@@ -21,8 +21,9 @@ import {
 } from "./model"
 import { projectInboxMessage, sessionParentID, structuredErrorText, toolAttachments, toolOutputText } from "./projection"
 import { runningShellFromWire, type RunningShell, type ShellEnd } from "./background-shell"
-import { imageJobUpdate, type ImageJobUpdate } from "./background-image"
-
+import { mediaJobUpdate, type MediaJobUpdate } from "./background-image"
+import type { CatalogKind } from "./catalog-kind"
+export type { CatalogKind } from "./catalog-kind"
 
 export type SessionPatch = {
   title?: string
@@ -58,18 +59,6 @@ export type ToolTransition =
   | { kind: "success"; output: string; attachments?: FilePart[]; metadata?: Metadata; executed: boolean; end: number }
   | { kind: "failed"; error: string; errorType?: string; output?: string; metadata?: Metadata; executed: boolean; end: number }
 
-export type CatalogKind =
-  | "config"
-  | "agent"
-  | "command"
-  | "skill"
-  | "plugin"
-  | "provider"
-  | "model"
-  | "credential"
-  | "project"
-  | "websearch"
-
 export type SessionTurnStart = { at: number; source: "host" | "live" }
 
 export const hostTurnStart = (startedAt: number, hostNow: number): SessionTurnStart => ({
@@ -96,7 +85,7 @@ export type SyncEvent =
   | { type: "message.part.updated"; properties: { sessionID: string; part: Part } }
   | { type: "message.part.delta"; properties: { sessionID: string; messageID: string; partID: string; field: "text" | "raw"; delta: string } }
   | { type: "message.tool.transition"; properties: { sessionID: string; messageID: string; partID: string; transition: ToolTransition } }
-  | { type: "message.parts.replaced"; properties: { sessionID: string; messageID: string; parts: Part[] } }
+  | { type: "message.parts.replaced"; properties: { sessionID: string; messageID: string; parts: Part[]; whilePending?: true } }
   | { type: "message.compaction.delta"; properties: { sessionID: string; delta: string } }
   | { type: "permission.asked"; properties: PermissionRequest }
   | { type: "permission.replied"; properties: { sessionID: string; requestID: string } }
@@ -111,34 +100,21 @@ export type SyncEvent =
   }
   | { type: "shell.started"; properties: { shell: RunningShell } }
   | { type: "shell.ended"; properties: { shellID: string; end: ShellEnd; endedAt: number } }
-  | { type: "image.job.updated"; properties: ImageJobUpdate }
+  | { type: "media.job.updated"; properties: MediaJobUpdate }
+  | { type: "session.images.changed"; properties: { sessionID: string } }
   | { type: "vcs.branch.updated"; properties: { branch?: string } }
   | { type: "filesystem.changed"; properties: { file: string } }
   | { type: "mcp.status.changed"; properties: { server: string } }
   | { type: "catalog.updated"; properties: { kind: CatalogKind } }
   | { type: "location.shutdown"; properties: Record<never, never> }
   | { type: "openchamber.notification"; properties: OpenchamberNotification }
-  | { type: "openchamber.permission-auto-accept"; properties: { sessions: Record<string, boolean>; modes?: Record<string, "ask" | "safety" | "auto">; revision?: number; spaceId?: string } }
-  | { type: "openchamber.permission-left-for-user"; properties: { permissionId: string; sessionId: string; directory: string | null; spaceId?: string } }
   | { type: "openchamber.page-waiting"; properties: { sessionID: string; directory: string | null; page: { id: string; title: string } } }
   | { type: "openchamber.page-settled"; properties: { sessionID: string; pageID: string } }
   | { type: "openchamber.session-assist"; properties: { sessionID: string; directory: string | null; pending: boolean } }
   | { type: "openchamber.workflow-run"; properties: { run: WorkflowRun } }
-  | { type: "openchamber.workflow-run-removed"; properties: { runId: string; parentSessionId: string } }
+  | { type: "openchamber.workflow-run-removed"; properties: { runId: string; parentSessionId: string | null } }
 
-export type OpenchamberNotification = {
-  kind?: string
-  sessionId?: string
-  directory?: string
-  title?: string
-  body?: string
-  tag?: string
-  requireHidden?: boolean
-  showWhenFocused?: boolean
-  toastOnly?: boolean
-  desktopNotificationDelivered?: boolean
-  desktopStdoutActive?: boolean
-}
+export type { OpenchamberNotification }
 
 export type RoutedSyncEvent = {
   directory: string
@@ -146,7 +122,6 @@ export type RoutedSyncEvent = {
 }
 
 export const GLOBAL_EVENT_DIRECTORY = "global"
-
 
 const ZERO_TOKENS: TokenUsageInfo = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
 
@@ -177,7 +152,6 @@ const toolTransition = (sessionID: string, messageID: string, callID: string, tr
 const finiteExit = (exit: number | "Infinity" | "-Infinity" | "NaN" | undefined): number | undefined =>
   exit === "Infinity" || exit === "-Infinity" || exit === "NaN" ? undefined : exit
 
-
 export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
   switch (event.type) {
     case "server.connected":
@@ -185,7 +159,6 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
 
     case "installation.update-available":
       return [{ type: "installation.update-available", properties: { version: event.data.version } }]
-
 
     case "session.created": {
       const info: Session = compact({
@@ -330,7 +303,7 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
         updated,
         {
           type: "message.parts.replaced",
-          properties: { sessionID: event.data.sessionID, messageID: event.data.inboxID, parts: projected.parts },
+          properties: { sessionID: event.data.sessionID, messageID: event.data.inboxID, parts: projected.parts, whilePending: true },
         },
       ]
     }
@@ -402,7 +375,7 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
               id: event.data.assistantMessageID,
               sessionID: event.data.sessionID,
               role: "assistant",
-              time: { created: event.created },
+              time: { created: event.data.started },
               agent: event.data.agent,
               providerID: event.data.model.providerID,
               modelID: event.data.model.id,
@@ -735,8 +708,9 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
     case "websearch.updated":
       return [{ type: "catalog.updated", properties: { kind: "websearch" } }]
 
-    // external: https://github.com/anomalyco/opencode/tree/v2.3.0/packages/core/src Integration changes also publish provider.updated and model.updated; handling both doubles catalog reads.
     case "integration.updated":
+      // external: https://github.com/anomalyco/opencode/tree/v2.4.3/packages/core/src A status-only connection change publishes integration.updated alone.
+      return [{ type: "catalog.updated", properties: { kind: "integration" } }]
     case "session.inbox.delivery.changed":
     case "installation.updated":
     case "models-dev.refreshed":
@@ -772,9 +746,15 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
     case "persistent-pty.updated":
     case "artifact.updated":
       return []
+    case "session.asset.added":
+    case "session.asset.updated":
+      if (event.data.asset.type !== "image" && event.data.asset.type !== "video") return []
+      return [{ type: "session.images.changed", properties: { sessionID: event.data.sessionID } }]
+    case "session.asset.removed":
+      return [{ type: "session.images.changed", properties: { sessionID: event.data.sessionID } }]
     case "experimental.job.updated": {
-      const update = imageJobUpdate(event.data?.info)
-      return update ? [{ type: "image.job.updated", properties: update }] : []
+      const update = mediaJobUpdate(event.data?.info)
+      return update ? [{ type: "media.job.updated", properties: update }] : []
     }
 
     case "tui.command.execute":
@@ -782,12 +762,9 @@ export function translateWireEvent(event: OpenCodeEvent): SyncEvent[] {
     case "tui.session.select":
     case "tui.toast.show":
       return []
-
-    default: {
-      const remaining: `rpc.${string}` = event.type
-      void remaining
+    default:
+      void (event.type satisfies `rpc.${string}` | `experimental.space.${string}` | "experimental.push.updated" | "env_secret.updated" | "session.tool.durable")
       return []
-    }
   }
 }
 
@@ -810,6 +787,7 @@ export function syncEventSessionID(event: SyncEvent): string | undefined {
     case "session.deleted":
     case "session.forked":
     case "session.revert.committed":
+    case "session.images.changed":
     case "session.status":
     case "session.idle":
     case "session.error":

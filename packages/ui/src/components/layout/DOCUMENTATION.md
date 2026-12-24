@@ -7,6 +7,10 @@ frames, file tree, project-action controls and extension hosts. The tab store,
 its scopes and seeding belong to `stores/DOCUMENTATION.md`
 (`useSessionTabsStore`); surface implementations own their content and editors.
 
+## Project knowledge on a machine
+
+Project knowledge in a machine session uses the same Git identity match as the session's project icon. The hub reads and writes the matched project's notes, todos and plans in its existing store. The machine keeps its own knowledge; opening its session in the hub does not copy or overwrite either store.
+
 ## Context panel file tab menu
 
 The menu of a file tab in `ContextPanel.tsx` acts on the right-clicked tab,
@@ -19,7 +23,15 @@ client). VS Code does not mount `ContextPanel`, so it has no such menu.
 
 `ContextPanel` owns the open-file strip in each workspace zone. Its editor mounts `FilesView`, which has no tab row of its own. The file strip enables `SortableTabsStrip`'s `scrollWithWheel` option, so a regular vertical mouse wheel reaches tabs past either edge without changing the open file or showing a scrollbar. Other context panel tab modes keep their existing wheel behavior.
 
+## Context panel shared pages header
+
+The `pages` surface keeps its tab strip while the header has at least 24rem for it. Narrower, as on a phone, `ContextPagesHeader` shows one title in its place: the surface's name on the list, or a back arrow to the list and the open page's title. The switch is a container query on the header, so a narrow desktop panel gets the same and nothing re-renders on resize. Open pages stay tabs underneath and reachable from the list, which shows every received page.
+
 ## Context panel window
+
+`data-theme-part="context-panel"` belongs to the rounded zone card. The
+outer slot includes the gutters and stays mounted even when closed. Giving
+it the card fill paints stripes beside and below the chat.
 
 `ContextWindowLayout.tsx` is the context panel in a window of its own: the
 rail and three zones, with the bottom zone as the center column where a main
@@ -29,7 +41,7 @@ that window expands, since the center already takes the room. The mode
 itself, routing and following the main window live in `lib/contextWindow`
 (`DOCUMENTATION.md` there). While a main window is detached, `MainLayout`
 mounts no zones, panes, drop overlay or fit arbiter, and keeps only the
-closed right zone, whose slot holds the work-status card. In the rail's place
+closed right zone, which coordinates Work status with the chat width pin. In the rail's place
 it shows `DetachedPanelRail`: a pressed button that brings the panel window
 to the front, and in the slot of the detach control a button that brings the
 panel back to this window, so the panel is never out of reach from the chat
@@ -41,6 +53,9 @@ the panel; in the panel window the rail's control sends it back.
   one header height: the center card takes no top gutter (the side cards
   have none), and without the desktop header the row is padded by the
   cards' bottom gutter so no card touches the window's edge.
+- With macOS vibrancy or Windows Acrylic the detached window tints its whole frame once, including the
+  titlebar, rail and empty center. Only the cards paint the opaque canvas;
+  painting the center slot would hide the native blur even with no tab open.
 - The center is a destination everywhere a zone is chosen: the zone menu
   (`ZoneMoveMenuItems`) names the bottom zone "center" there with its own
   icon, and the drop overlay labels its target the same way.
@@ -68,6 +83,11 @@ shortcut opens the same field there; only the chat header on screen takes it,
 so the compact layout's chat header, mounted behind the sessions list, and a
 new-session draft decline it.
 
+- A click in the session list opens a preview tab that the next click
+  replaces. The session menu's "Open in → New tab" opens the session as a kept
+  tab, the same as a double-click on the preview tab or a sent message; the
+  item hides when the session already has a kept tab in the tab set on
+  screen; for a session kept in another project's set it switches to that tab.
 - The store keeps ids and order only. An id whose session is not in the
   loaded list stays stored and does not render, so a partial session list
   never destroys the working set.
@@ -76,10 +96,23 @@ new-session draft decline it.
   edge fade while tabs hide behind it.
 - A long title fades out at its end (`.session-tab-title` in `index.css`)
   rather than ending in an ellipsis, which read as clutter next to the state
-  mark.
+  mark. Only the wrapper clips the title. Its mask has vertical room for the
+  letter tails, offset by a negative margin so the title stays centered.
+- The tabs sit in one content element inside the scroller that clips to their
+  width. A dragged tab's translate would otherwise widen the scroll range, and
+  the strip's edge auto-scroll would keep moving the bar into empty space.
 - The running or unread mark sits at the tab's end and takes room only while
   shown. The project icon sits at the start; on hover or keyboard focus the
   close button takes its slot, so the tab reserves no room for a control.
+- While the session or one of its subagents waits for an answer or a
+  permission, only the yellow request icon moves, on the active tab too.
+  The title and rename field stay still. Reduced motion or turning off
+  animated indicators keeps the request icon static, as in the sidebar.
+- A lead session's tab carries the lead's face, the sidebar's lead mark in
+  the lead's color (`LeadAvatarIcon`, see the sidebar's *Leads*), between the
+  project icon and the title, so the working set shows which of its sessions
+  are leads and which lead each is. The tab's state mark at its end keeps its
+  own color.
 - The session menu opens on right-click only, without changing the active
   tab. It is the sidebar row's session menu (`SessionActionsMenuItems` in
   `components/session/sidebar/sessions/`, through
@@ -120,7 +153,9 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
 - Zone placement belongs to a whole surface. A rail icon, panel tab, header or
   nested terminal strip moves that surface once on drop. Targets are measured
   at drag start; only hover state changes before release. A gesture outside its
-  source consumes the source action even when it misses a target.
+  source consumes the source action even when it misses a target. Escape,
+  window blur, losing the primary button outside the window, document hiding or
+  host unmount cancels the active drag and clears the drop overlay.
 - A zone renders only its own tabs. During closing it keeps the last visible
   tab, because store reconciliation can already select another surface.
 - Zone frames register body and toolbar hosts and start layout animations
@@ -140,11 +175,16 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   current owner releases it. Bookkeeping updates precede reentrant store writes.
 - Cross-window synchronization adopts placement without changing what each
   window has open. A save lacking placement carries no placement update, so
-  older clients cannot reset another window's moves.
-- The right slot interpolates one width for the context panel and work-status
-  card. Card eligibility is calculated while the panel is closed too, so opening
-  has its final destination immediately. Gutters belong to card margins and
-  disappear when the slot closes; the slot establishes its own stacking context.
+  older clients cannot reset another window's moves. A window follows the
+  newest stored save, not the event's copy, and adopts it without saving it
+  back, so two windows that saved conflicting moves settle on the later one
+  instead of trading them forever.
+- The right zone and Work status each animate their own width on the sidebar's
+  clock. The chat pin counts both, so one can replace the other without a
+  second reflow. The right and bottom zones animate from their outer gutter
+  sizes, so opening never nudges the chat the wrong way on the first frame. Avoid
+  `:has()` on the chat area to detect a panel toggle: Chromium invalidates
+  styles across the transcript before the first frame.
 - Full-page surfaces hide the chat, its floating controls, the work-status card
   and the bottom zone. Selecting a session or draft closes the page, including
   switching between drafts whose open boolean stays true. Desktop Close acts
@@ -181,9 +221,39 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
 - Rail modifier badges reset on release, blur or digit consumption. A digit
   stays consumed until the next hold, and the configuration control takes no
   digit or sortable position. Disconnected integrations close their surfaces.
-- The Git rail badge uses the same root and nested repository selection as
-  GitView. A remembered nested repository refreshes independently because the
-  chat keeps only its root warm. Git activity does not leak to other surfaces.
+- The Git rail badge uses the same root and the same repository list as
+  GitView and counts the changed files of every listed repository together
+  (`countChangedFiles`). It reads their statuses only while the badge
+  can show and no surface showing the repositories reads them already; while
+  the Work Status card hides the badge it refreshes only a remembered nested
+  repository, because the chat keeps only its root warm. Git activity does not
+  leak to other surfaces.
+- During a width animation of the sidebar or a context zone, the chat takes
+  its end width on the click (`usePinWidthThroughLayoutAnimation` on the chat's
+  wrapper in `MainLayout`): the transcript re-wraps once, at the start, both
+  when a panel opens and when it closes, and the panel or sidebar finishes its
+  own animation around the settled text. While a closing panel or sidebar
+  slides away, the wider chat runs under the edge that is still moving and is
+  clipped there. The end width is the chat area's live width minus the growth
+  of every animating sibling (its declared width against its rendered width),
+  recomputed whenever a sibling's declared width changes during the animation:
+  a second toggle, an expanded size or the work-status reservation can arrive
+  in a later commit. The pinned wrapper sits against the chat edge that does
+  not move (the end edge when only something before the chat animates, such
+  as the sidebar), so the text is already where it will stay; anchored at the
+  moving edge, a centered column slid past its place and jumped back when the
+  pin released. When the text column is at its maximum width at the start and
+  the chat stays at least that wide, the text cannot re-wrap, so nothing is
+  pinned and the centered column glides with the chat. The Full chat width has
+  no maximum for the transcript, so every animation pins it; the composer keeps
+  the Wider cap inside the same pinned wrapper and lands on its final center in
+  the same frame the transcript re-wraps. Skipping the pin for Full left the
+  transcript re-wrapping on every animation frame. A width drag clears the
+  pin until the layout settles.
+- Rail items are memoized and each `SortableContext` gets an id array that
+  keeps its identity until the surfaces change. dnd-kit hands a new context to
+  every sortable item when its `items` array is new, which re-rendered every
+  rail item, with its tooltip and context menu, on each panel toggle.
 - Guest badges clear when the visible panel opens, while microphone activity
   remains visible on that panel. Counts stay in accessible labels and tooltips;
   state indicators remain steady and selection remains neutral.
@@ -204,9 +274,14 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   the rail tooltip mounts its all-session cost reader only while open.
 - Raw previews show message-id suffixes because the prefixes are shared. Text
   remains React-escaped, and zero token counts remain visible before streaming.
-- The header leaves context usage to the visible card's Session section when
-  that section shows it, and leaves project/branch metadata to visible Work
-  Status. Each reading appears once; hiding the card restores the header's copy.
+- The header leaves context usage to the inline Work Status card's Session
+  section (the overlay form leaves the chip in place), and leaves project/branch metadata to visible Work Status. Hiding the
+  card or its Session section restores the header's context readout. That
+  readout adds the total cost, subagents included, only when it is above zero:
+  a session without pricing keeps the compact chip (#5975). Its tooltip
+  separates session cost from recursive subagent cost. The live cost
+  subscription stays in a leaf so cost updates do not re-render the header's
+  context controls.
 - Session-tab seeding waits for a complete session list. Multi-run lanes share
   one preview tab. Active-tab reveal leaves room for edge fades so hover
   controls remain readable; physical scroll geometry accounts for negative RTL
@@ -216,10 +291,26 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   field. VS Code begins editing after menu closure returns focus.
 - Native window-control clearances and height floors stay in physical pixels
   because interface font scaling must not place content under traffic lights.
-  RTL mirrors layout while native controls remain on their physical edge.
+  The headers themselves grow with the scale. Main, mini-chat and context panel
+  windows send the measured height to macOS Electron
+  (`useTrafficLightHeaderHeight`), which shifts the native traffic lights down
+  to stay centered on the titlebar controls. The main window's control row
+  reports only once the header has published `--oc-header-height`: before that
+  the row has the stylesheet's fallback height. RTL mirrors layout while native
+  controls remain on their physical edge.
 - The titlebar control cluster mounts once above the sidebar and header. Both
   reserve its measured footprint, including overflow through scrollWidth; its
   width is capped to the sidebar so larger interface text cannot cover the chat.
+- The sidebar resize target occupies the first four pixels of the chat or left
+  panel so the sidebar scrollbar keeps its full hit area. The open sidebar
+  needs no extra gutter. Closing it restores the outer window inset.
+  It sits outside the clipped sidebar and cancels its width with a negative
+  margin, so dragging and opening use the same sidebar width.
+- The chat frame clips the theme backdrop to its own corners, including
+  the docked work-status column. The layout wrappers
+  allow the panel shadows to paint over the sidebar. The left and bottom
+  slots still clip moving content, extending only the sidebar-facing edge
+  for the shadow.
 - Sidebar content stays mounted while closed and skips rendering after its close
   animation. Only its content landmark becomes inert; the surrounding column
   keeps its accessibility state, avoiding transcript accessibility reserialization.
@@ -253,8 +344,11 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   It waits for staggered servers, opens a sole candidate and offers multiple
   candidates. While offering multiple candidates it keeps listening so late
   servers remain selectable; opening a sole candidate ends collection.
-- Extension frames derive identity from the mounted guest and current
-  contentWindow. Payloads cannot choose another guest, overlay entry or directory;
+- The host talks to a sandboxed shell that confines its child with `frame-src`
+  to the entry URL or, for relay documents, no network frame at all. The shell
+  accepts one hello and stops forwarding on a second child load. A sandboxed
+  frame's origin and contentWindow alone cannot distinguish a remote successor.
+  Payloads cannot choose another guest, overlay entry or directory;
   overlay children inherit their owner's actual directory. Paused or unapproved
   guests keep frames and effects down, including teardown toasts.
 - Only the rail panel consumes parked items and clears badges. Strict Mode's
@@ -268,7 +362,7 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   the mobile drawer does not pass `panelOpen` and keeps its item.
 - A new guest document retires the previous document's generation waiters.
   Answers arriving after a document leaves are retained for the next listening
-  frame. File delivery and command registration wait for hello or load; theme
+  frame. File delivery and command registration wait for hello; theme
   and session pushes cannot reload a file editor's contents.
 - Catalog reparse alone does not request a new account. Package changes reload
   ordinary frames, but file editors defer them until reopening to preserve
@@ -291,12 +385,43 @@ so it survives the sidebar closing and reopening. A folder change remounts the t
   idle; its docked extension page stays mounted. Page thickness respects its
   minimum and half-panel limit so the picture remains visible. Mobile popovers
   use modal sheets and close through user dismissal or an overlaid host dialog.
+- `GuestBlockPopover`, mounted once by `GuestHosts`, draws the block that
+  `useGuestBlockPopoverStore` asks for: the extension's block in
+  `GuestPopover` (or `GuestPopoverSheet` on the phone) anchored to the host
+  element that opened it, which is the popover's owner, so the shared
+  controller, Escape, outside-click, owner-scroll and modal rules apply. The
+  block call carries `placement: 'popover'`, so `PluginPane` and the machine
+  bridge refuse `answerBlock` and accept `closePopover` for that block's name
+  only. A machine's extension mounts `MachinePluginPane`. Both panes are
+  pinned to the session and directory of the chat that opened the block. When the opener
+  stands for a link, a host row under the frame shows the link and opens it
+  through the route a click on it would have taken. The popover opens below
+  the opener with its edge on the opener's starting edge (`align: 'start'` in
+  `positionGuestPopover`), so it stays over the reply column.
+- A focused `GuestPopover` gives the frame focus when it mounts and again when
+  it loads, unless the user moved focus elsewhere in between. A block
+  popover's frame mounts after the popover, once its chunk and document arrive, and
+  focus given to an iframe before its document exists does not reach that
+  document.
+- The frame shell (`guestFrameShell.ts`) hands focus to the guest's own
+  document through `contentWindow.focus()` when the shell receives focus or
+  the guest loads. Focusing the guest's iframe element from the shell leaves
+  the guest document without focus, so keys such as Escape would stop in the
+  shell.
 - VS Code owns its work-status column without mounting ContextPanel. Its
   bootstrap catches up with connection state posted before listener registration
   and completes only after live provider and agent loads; persisted catalogs
   cannot mark a cold start complete.
+- With VS Code session tabs enabled, the sidebar uses the compact session list
+  at every width and mounts no chat. The editor chat waits for its own session
+  directory before selecting the restored session or a notification's reply.
 
 ## Decisions
+
+### Why the header keeps the cost split in the tooltip
+
+The total fits beside the context percentage. Keeping the session and
+subagent breakdown in the tooltip keeps the header compact.
 
 ### Why lazy surfaces and not eager imports
 
@@ -311,6 +436,27 @@ Editors, terminals, walkthroughs and extension pages retain undo, sessions,
 reading position and unsent form state in one detached host element. Moving
 that element between zone bodies preserves their React state; moveBefore also
 preserves DOM state where supported, while Electron webviews still reload on moves.
+
+### Why an inactive extension pane is transparent and not hidden
+
+An extension pane is a sandboxed cross-origin frame. Hidden with `display: none`
+or `visibility: hidden`, Chromium treats it as not shown: on desktop the first
+frame after switching back is the empty host surface (a blank flash, #6087),
+and a frame mounted while the window was minimized stayed blank on every later
+switch. `guestPaneVisibility`
+(`guestPaneVisibility.ts`) keeps the inactive pane at `opacity: 0` with
+`pointer-events: none` and `inert`, so it takes no clicks, focus or screen
+reader attention, and Chromium still throttles its frame (no animation frames
+while hidden). Measured in a dark-theme desktop window, switching between an
+extension and Files or Context: 16 blank frames over 8 switch cycles with
+`display: none`, none with `opacity: 0`; `visibility: hidden` passed the plain
+switches but kept the frame mounted while minimized blank. This covers
+extension panes docked in the desktop layout. A browser without native `inert`
+(older WebKit, iPadOS 15) falls back to `display: none`, because
+`pointer-events: none` alone would leave the frame in the focus order and the
+accessibility tree. Built-in tabs are host React views and keep `display: none`;
+the Browser tab keeps `invisible`; hosted mobile and Capacitor hide extension
+panes in `MobileWorkspaceDrawer` with `hidden`.
 
 ### Why conditional measurements and not resize state on every frame
 
@@ -330,6 +476,21 @@ on every pointer frame; interpolated updates would trail the pointer.
 A window overlay supplies the cursor and intercepts embedded pages that would
 swallow pointer events. Window-level release, cancel and blur handlers end the
 gesture because capture alone can fail over iframes or disappear with a handle.
+The file tree column's own width grip ends the same way: the tree ignores the
+pointer while that grip is held, so a release lost to another window would
+otherwise leave the tree dead until reload.
+
+### Why the context message list shares the panel scroller
+
+The summary and raw messages scroll together. Long lists measure the summary's
+offset and each mounted row, retaining expanded JSON and keyboard focus outside
+the visible range. Keeping all the previews mounted made every panel transition
+restyle thousands of elements. A closed panel stops reading message updates
+and catches up when opened.
+
+### Why a critically damped spring for ContextPanel and not a 180 ms CSS ease-in-out transition
+
+`ContextPanel` drives its outer slot size on `panelFrameLoop` with a critically damped spring (`bounce: 0`, duration scaled by `sqrt(width / 480)` clamped to `0.13s–0.23s`), keeping the inner card at its open width and fading opacity only across the last 15% near closed (`panelOpacity`). Mid-flight retargeting preserves velocity, a transparent overlay blocks pointer events while closing without flipping inherited `inert`/`pointer-events` mid-flight, and `content-visibility: hidden` skips the closed card at rest. In the desktop app a card holding a loaded browser page (`browserPagesZone` in `zoneHosts.ts`) is not skipped, because Chromium gives such a page no frame, and one created there no size, so agents could not use it. A 180 ms CSS `cubic-bezier(0.4, 0, 0.2, 1)` transition had a sluggish start, only ~10 frames across 640 px, an abrupt stop, and linearly faded the card across the whole travel.
 
 ### Why settled interactivity and not immediate inert toggles
 
@@ -348,7 +509,7 @@ zone itself activates descendant focus-visible selectors across a large tree.
 ### Why clip overflow and not a hidden scroll container
 
 The right slot clips both axes so tab reveal cannot scroll its wider hidden
-content and drag the work-status card sideways. A size data attribute conveys
+content sideways. A size data attribute conveys
 the target size without an inherited CSS variable that restyles descendants.
 The zone and its card take their size as literal widths for the same reason:
 the zone's size used to be an inherited custom property, and every expand or
@@ -368,18 +529,52 @@ Portalled toolbars sit in the header DOM while their React events follow a
 different ancestry. Native listeners cover the header's empty drag regions
 without taking buttons, fields or strips that already own their gestures.
 
+### Why zone drags use pointer capture and WindowMouseSensor
+
+Releasing a pointer outside the window without capture drops the release event
+and leaves `useZoneDragStore.drag` populated until reload. Header drags and
+drag-out gestures capture the pointer once the overlay opens, check the primary
+button mask on every move, and cancel on Escape, window blur, pointer cancel,
+hidden document or unmount. Both place the surface by the release coordinates,
+because a release can land away from the last move; `pointerup` arrives before
+the `mouseup` or `touchend` on which dnd-kit finishes the gesture. Tab strips
+and the context rail pair `TouchSensor` with `WindowMouseSensor` because
+`@dnd-kit/core`'s stock `MouseSensor` ignores window blur and moves arriving
+with no button held. After a cancelled drag `WindowMouseSensor` swallows only
+the click that follows its `mouseup`; an earlier click came from the keyboard.
+
 ### Why one native no-drag region for the session tabs
 
 Electron can count a tab's no-drag rectangle even where the scroller clips it.
 While the tabs overflow (`data-tabs-overflow`), the scroller supplies one
 bounded native region so hidden tabs cannot block window dragging in the
-sidebar, and every gap that lies inside the viewport (`data-gap-in-view` on the
-slot after it, set on scroll and resize) gets a full-height drag region of its
-own, the slot's `::after`, apart from the separator's `::before`. Gaps move the
-window at the start and after scrolling, next to a clipped tab too. A strip that fits keeps per-tab regions and its gaps
+sidebar. The region is inherited, so the tabs' content element, which is as wide
+as all tabs and moves with the scroll, resets it along with the tabs; otherwise
+its unclipped box takes the sidebar's top strip back. Every gap that lies inside
+the viewport (`data-gap-in-view` on the slot after it, set on scroll and resize)
+gets a full-height drag region of its own, the slot's `::after`, apart from the
+separator's `::before`. Gaps move the window at the start and after scrolling,
+next to a clipped tab too. A strip that fits keeps per-tab regions and its gaps
 drag through the header. Tab controls keep their no-drag class for the header's
 gesture handler; open dialogs and menus turn the gap regions off like the
 header's.
+
+### Why the tab strip clips its content and not only its viewport
+
+A dragged tab is translated inside the scroller, and that translate counts
+toward the scroller's scrollable overflow. Edge auto-scroll then chased it:
+scrolling moved the tab further under the pointer, the tab's larger translate
+extended the range again, and the bar slid away indefinitely before snapping
+back on release. The tabs sit in one content element that clips to their own
+width, so the scroll range stays at the last tab and auto-scroll stops there.
+
+### Why the lead mark sits before the title and not at the tab's end
+
+The one-line sidebar row puts the flag before the title, and the tab is a
+one-line row, so the mark sits on the same side in both places. It goes after
+the project icon rather than in its slot: the close button takes that slot on
+hover, so a flag there would push the project identity aside or vanish under
+the close button.
 
 ### Why grouped hidden settings and not a visible allowlist
 
@@ -417,7 +612,9 @@ Widths remain keyed by path while rows leave view so horizontal scroll cannot
 snap back. Width writes wait a frame outside ResizeObserver; row changes prune
 old paths and remeasure from the pane width, restoring clamped scroll before
 paint. Virtualization waits for its scroller, new rows use measured heights,
-and selected files reveal once after ancestors load and the tree is visible.
+and selected files reveal once after ancestors load and the tree is visible: a
+row already on screen keeps its position (a partly clipped one is nudged into
+view), while a row off screen lands centred.
 
 ### Why independent cached listings and not resetting the tree
 

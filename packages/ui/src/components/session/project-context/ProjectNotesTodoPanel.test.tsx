@@ -54,7 +54,7 @@ for (const [name, value] of Object.entries({
 }
 
 type Context = Awaited<ReturnType<typeof fetchProjectContext>>;
-const emptyContext = (): Context => ({ notes: [], todos: [], plans: [], sharedPlansDir: null, notesTodosStore: 'local' });
+const emptyContext = (): Context => ({ notes: [], todos: [], plans: [], sharedPlansDir: null, sharedPlansError: null, notesTodosStore: 'local' });
 const peerNote: ProjectNote = {
   id: 'peer-note', body: 'Peer note', source: 'manual', pinned: false, createdAt: 1, updatedAt: 1,
 };
@@ -63,6 +63,9 @@ let readFailed = false;
 let readContext = async (): Promise<Response> => Response.json(serverContext);
 let reads = 0;
 const noteWrites: string[] = [];
+/** How many of the next note saves fail. */
+let noteSaveFailures = 0;
+let noteSaveGate: Promise<void> = Promise.resolve();
 let noteCreateGate: Promise<void> = Promise.resolve();
 let noteCreateFails = false;
 const todoWrites: string[] = [];
@@ -87,6 +90,11 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
     }
     if (init?.method === 'PATCH') {
       noteWrites.push(String(init.body));
+      await noteSaveGate;
+      if (noteSaveFailures > 0) {
+        noteSaveFailures -= 1;
+        return Response.json({ error: 'offline' }, { status: 503 });
+      }
       const { body } = z.object({ body: z.string() }).parse(JSON.parse(String(init.body)));
       const saved = { ...peerNote, body: body.trim(), updatedAt: 2 };
       serverContext = { ...serverContext, notes: [saved] };
@@ -169,6 +177,30 @@ const openNoteEditor = async () => {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
     }),
     text: () => view.state.doc.toString(),
+    blur: () => act(async () => {
+      view.contentDOM.dispatchEvent(new Event('blur'));
+    }),
+  };
+};
+/** Holds the note autosave timer, so a test runs it instead of waiting for it. */
+const holdAutosave = () => {
+  const originalTimeout = browser.setTimeout.bind(browser);
+  const scheduled: Array<() => void> = [];
+  const timeout = spyOn(browser, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+    if (delay !== 400) return originalTimeout(callback, delay, ...args);
+    scheduled.push(() => callback(...args));
+    const handle = originalTimeout(() => undefined, 0);
+    browser.clearTimeout(handle);
+    return handle;
+  });
+  return {
+    scheduled,
+    run: () => act(async () => {
+      const save = scheduled.at(-1);
+      if (!save) throw new Error('Autosave was not scheduled');
+      save();
+    }),
+    restore: () => timeout.mockRestore(),
   };
 };
 const mount = async () => {
@@ -183,6 +215,8 @@ beforeEach(() => {
   readContext = async () => Response.json(serverContext);
   reads = 0;
   noteWrites.length = 0;
+  noteSaveFailures = 0;
+  noteSaveGate = Promise.resolve();
   todoWrites.length = 0;
   noteCreateGate = Promise.resolve();
   noteCreateFails = false;
@@ -301,25 +335,76 @@ test('note autosave keeps whitespace in the editor and accepts later peer change
   serverContext = { ...serverContext, notes: [peerNote] };
   await mount();
   const editor = await openNoteEditor();
-  // Run the autosave callback explicitly so the test does not depend on timer timing.
-  const originalTimeout = browser.setTimeout.bind(browser);
-  let save: () => void = () => { throw new Error('Autosave was not scheduled'); };
-  const timeout = spyOn(browser, 'setTimeout').mockImplementation((callback, delay, ...args) => {
-    if (delay !== 400) return originalTimeout(callback, delay, ...args);
-    save = () => callback(...args);
-    const handle = originalTimeout(() => undefined, 0);
-    browser.clearTimeout(handle);
-    return handle;
-  });
+  const autosave = holdAutosave();
   try {
     await editor.type('  Local draft \n');
     expect(noteWrites).toEqual([]);
-    await act(async () => save());
+    await autosave.run();
   } finally {
-    timeout.mockRestore();
+    autosave.restore();
   }
   expect(noteWrites).toEqual([JSON.stringify({ body: 'Local draft' })]);
   expect(editor.text()).toBe('  Local draft \n');
+
+  serverContext = { ...serverContext, notes: [{ ...peerNote, body: 'Peer replacement', updatedAt: 3 }] };
+  await announce();
+  expect(editor.text()).toBe('Peer replacement');
+});
+
+test('a failed note autosave keeps the typed text and saves it when the editor loses focus', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+  const editor = await openNoteEditor();
+  noteSaveFailures = 1;
+  let release = () => {};
+  noteSaveGate = new Promise((resolve) => { release = resolve; });
+  const autosave = holdAutosave();
+  try {
+    await editor.type('Peer note and more');
+    await autosave.run();
+    await act(async () => release());
+    await settle();
+    expect(useProjectContextStore.getState().getEntry(project).notes[0].body).toBe('Peer note');
+    expect(editor.text()).toBe('Peer note and more');
+    expect(autosave.scheduled).toHaveLength(1);
+    expect(noteWrites).toHaveLength(1);
+  } finally {
+    autosave.restore();
+  }
+
+  await editor.blur();
+  await settle();
+  expect(serverContext.notes[0].body).toBe('Peer note and more');
+  expect(editor.text()).toBe('Peer note and more');
+});
+
+test('a failed early save does not mark a later save of the same text as unsaved', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+  const editor = await openNoteEditor();
+  noteSaveFailures = 1;
+  let release = () => {};
+  noteSaveGate = new Promise((resolve) => { release = resolve; });
+  const autosave = holdAutosave();
+  try {
+    await editor.type('Peer note A');
+    await autosave.run();
+    await editor.type('Peer note B');
+    await autosave.run();
+    await editor.type('Peer note A');
+    await autosave.run();
+    await act(async () => release());
+    await settle();
+  } finally {
+    autosave.restore();
+  }
+  expect(noteWrites).toHaveLength(3);
+  expect(serverContext.notes[0].body).toBe('Peer note A');
+  expect(editor.text()).toBe('Peer note A');
+
+  await editor.blur();
+  await settle();
+  expect(noteWrites).toHaveLength(3);
 
   serverContext = { ...serverContext, notes: [{ ...peerNote, body: 'Peer replacement', updatedAt: 3 }] };
   await announce();
@@ -527,4 +612,132 @@ test('a failed add puts the text back into its own project, not the one open mea
 
   await render();
   expect(field().value).toBe('Note for this project');
+});
+
+// The phone's pinned row asks the panel to open one note.
+const { toast } = await import('@/components/ui');
+const secondNote: ProjectNote = { id: 'second-note', body: 'Second note', source: 'manual', pinned: false, createdAt: 2, updatedAt: 2 };
+const askForNote = async (noteId: string, projectContextId = resolveProjectContextId(project) ?? '') => {
+  await act(async () => useUIStore.getState().requestProjectKnowledgeNote(projectContextId, noteId));
+  await settle();
+};
+const noteRequest = () => useUIStore.getState().projectKnowledgeNoteRequest;
+const openEditorText = async () => {
+  await settle();
+  await settle();
+  const editorNode = host.querySelector<HTMLElement>('.cm-editor');
+  const view = editorNode ? EditorView.findFromDOM(editorNode) : null;
+  return view ? view.state.doc.toString() : null;
+};
+
+test('a requested note opens once a panel that was still loading holds it', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  readContext = async () => { await gate; return Response.json(serverContext); };
+  await mount();
+
+  await askForNote(peerNote.id);
+  expect(await openEditorText()).toBeNull();
+  expect(noteRequest()).not.toBeNull();
+
+  await act(async () => release());
+  await settle();
+  expect(await openEditorText()).toBe('Peer note');
+  expect(noteRequest()).toBeNull();
+});
+
+test('a requested note waits for a hidden panel and opens when it is shown, on the Notes section', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  root = createRoot(host);
+  await render(false);
+  useUIStore.setState({ projectContextTab: 'todos' });
+
+  await askForNote(peerNote.id);
+  expect(await openEditorText()).toBeNull();
+  expect(noteRequest()).not.toBeNull();
+
+  await render(true);
+  expect(await openEditorText()).toBe('Peer note');
+  expect(useUIStore.getState().projectContextTab).toBe('notes');
+});
+
+test('a requested note the project no longer has is reported as gone, and a failed read as failed', async () => {
+  const reported = spyOn(toast, 'error').mockImplementation(() => '');
+  try {
+    serverContext = { ...serverContext, notes: [peerNote] };
+    await mount();
+
+    await askForNote('deleted-note');
+    await settle();
+    expect(reported.mock.calls.map((call) => call[0])).toEqual(['This note no longer exists']);
+    expect(noteRequest()).toBeNull();
+    expect(await openEditorText()).toBeNull();
+
+    // The same request while the server cannot be read says nothing about the note.
+    readFailed = true;
+    await askForNote('another-note');
+    await settle();
+    expect(reported.mock.calls.map((call) => call[0])).toEqual(['This note no longer exists', 'Failed to load project notes']);
+    expect(noteRequest()).toBeNull();
+  } finally {
+    reported.mockRestore();
+  }
+});
+
+test('a requested note replaces an open search and another open note without losing what was typed there', async () => {
+  serverContext = { ...serverContext, notes: [peerNote, secondNote] };
+  await mount();
+  const firstCard = [...host.querySelectorAll<HTMLElement>('li[role="button"]')].find((card) => card.textContent?.includes('Peer note'));
+  if (!firstCard) throw new Error('Note card missing');
+  await act(async () => firstCard.click());
+  await settle();
+  await settle();
+  const editorNode = host.querySelector<HTMLElement>('.cm-editor');
+  const view = editorNode ? EditorView.findFromDOM(editorNode) : null;
+  if (!view) throw new Error('Note editor missing');
+  await act(async () => { view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: 'Typed and not saved yet' } }); });
+  const searchToggle = () => host.querySelector<HTMLButtonElement>('button[aria-pressed][aria-label^="Search"]');
+  await act(async () => searchToggle()?.click());
+  expect(searchToggle()?.getAttribute('aria-pressed')).toBe('true');
+
+  await askForNote(secondNote.id);
+
+  expect(await openEditorText()).toBe('Second note');
+  expect(noteWrites.map((write) => JSON.parse(write).body)).toContain('Typed and not saved yet');
+  expect(searchToggle()?.getAttribute('aria-pressed')).toBe('false');
+});
+
+test('a note requested for another project or another host is dropped', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  await mount();
+
+  await askForNote(peerNote.id, 'path_another_project');
+  expect(noteRequest()).toBeNull();
+  expect(await openEditorText()).toBeNull();
+
+  await act(async () => {
+    useUIStore.setState({ projectKnowledgeNoteRequest: { projectContextId: resolveProjectContextId(project) ?? '', noteId: peerNote.id, runtimeKey: 'another-host' } });
+  });
+  await settle();
+  expect(noteRequest()).toBeNull();
+  expect(await openEditorText()).toBeNull();
+});
+
+test('a requested note still being read for is dropped when the panel is closed, and does not open on the next visit', async () => {
+  serverContext = { ...serverContext, notes: [peerNote] };
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  readContext = async () => { await gate; return Response.json(serverContext); };
+  await mount();
+  await askForNote(peerNote.id);
+  expect(noteRequest()).not.toBeNull();
+
+  await render(false);
+  expect(noteRequest()).toBeNull();
+
+  await act(async () => release());
+  await settle();
+  await render(true);
+  expect(await openEditorText()).toBeNull();
 });

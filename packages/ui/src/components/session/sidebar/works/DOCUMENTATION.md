@@ -11,6 +11,12 @@ view, In work, Drafts, Folders with worktrees) describes how they are laid out.
    registered project work, directly or through its top-level session),
   and where a worktree's archived sessions hold it in that order
   (`buildWorktreeArchiveAnchors`), so archiving does not move a worktree.
+  By project and custom time sections (`anchors`) take the gaps between root
+  sessions, and worktrees in the same gap keep the project's order. The list
+  by time (`timelineAnchors`) takes the gaps between top-level rows, so a
+  subagent shown at the top level because its parent is not loaded counts as
+  one and a nested one does not, and worktrees in the same gap keep the order
+  of their archived sessions, newest first.
   A work is a linked worktree's or an isolated space's group (`isGroupWork`:
   not the root, not an archive) with every session in it, or a root session of
   the project root with what nests under it. Work keys are
@@ -18,8 +24,16 @@ view, In work, Drafts, Folders with worktrees) describes how they are laid out.
   model already uses, so collapse state is shared) and `session:<id>` for a
   session. `worktreeFolderMemberId` is a worktree's or a space's member id in
   a root folder.
-- `workActions.ts`: the session a click opens (`pickWorkSessionToOpen`: past
-  reviews and forks, newest first), Track, and Done on a worktree work
+- In work, `listedSessions` limits worktree navigation and visible rows to
+  roots still listed after individual Done actions. When a worktree group is
+  moved out of its project into In work (`movedGroupKeys`), done roots stay
+  listed there so they are not hidden from both sections, and
+  `navigationSessions` keeps them from becoming what the header opens. The full
+  `sessions` list remains authoritative for worktree actions, including archive and delete.
+- `workActions.ts`: the session a click opens (`findWorkLead`, the work's lead
+  anywhere in its tree, because a folded row hides it and the lead is where
+  the work is steered; else `pickLatestWorkSession`: past reviews and forks,
+  newest first, also Track's target), Track, and Done on a worktree work
   (`finishWorktreeWork`: sessions done, the work left, and with `archive` the
   worktree archived with its sessions) or a space work (`finishSpaceWork`:
   sessions done, the work left and the space stopped unless an agent still
@@ -51,6 +65,18 @@ Invariants:
 - Done leaves a work before optional worktree archival, because archival cannot
   remove the checkout still on screen. Busy or unreadable activity keeps the
   worktree after its sessions leave In work.
+- With "Group sessions in worktrees" off, each root in a
+  local worktree is its own work ref. It retains its origin group for inherited
+  folder and pin-list membership. Machines and spaces stay grouped.
+  Track respects inherited worktree pins when pinned work is excluded from In work.
+  The default Pinned list keeps the worktree row if all its conversations use custom pin lists.
+  The worktree's own pin stays reachable from those rows: `worktreePin` on the
+  row adds "Pin worktree to" beside the session's "Pin to" (`worktreePin.ts`),
+  and neither changes the other.
+  Empty groups remain available for drafts and workspace actions.
+  `list/sessionRowProjection.ts` owns their pin, folder and draft projections;
+  `sessionRowFolders.ts` owns timeline folder projection and whole-work selection.
+
 - Display lineage belongs to `lib/sessionWorkLineage.ts`. Archive, delete and
   restore follow OpenCode's `parentID` plus linked reviews. Forks and promoted
   `/btw` conversations remain independent; move also carries the rendered tree.

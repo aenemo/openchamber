@@ -2,21 +2,21 @@ import { documentDataUrl } from '../source-control/document-versions.js';
 import { isPlainObject, isPresent, isString } from '../shared/guards.js';
 import { mapLimited } from '../shared/map-limited.js';
 import { changeRequestNetworkTarget } from '../source-control/repository-network.js';
+import { notApplied } from '../source-control/mutation-classification.js';
 import {
-  asDraftTitle, asReadyTitle, branchRepoId, liveChangeRequestSummary, liveIssueSummary,
-  mapGiteaChangedFile, mapGiteaCI, mapGiteaComment, mapGiteaIssue, mapGiteaPull, mapGiteaRepo,
-  mapGiteaReviewBody, mapGiteaReviewComment, mapGiteaReviewerStates, mapGiteaUser, mapGiteaVerdict, splitUnifiedDiff, SUBMITTED_REVIEW_STATES,
+  asDraftTitle, asReadyTitle, branchRepoId, liveChangeRequestSummary, liveIssueSummary, mapGiteaChangedFile, mapGiteaCI, mapGiteaComment, mapGiteaIssue, mapGiteaPull, mapGiteaRepo, mapGiteaReviewBody, mapGiteaReviewComment, mapGiteaUser, splitUnifiedDiff, SUBMITTED_REVIEW_STATES, type GiteaProject,
 } from './mappers.js';
 import { resolveGiteaReposFromDirectory } from './repo.js';
-import { giteaItemWrites } from './item-writes.js';
+import { giteaBranchFlags, giteaItemWrites } from './item-writes.js';
 import { createPeopleReader } from './people.js';
+import { createReferenceCandidates } from './reference-candidates.js';
+import { canDismissReviews, giteaReviewMethods, readReviewContext } from './review-summaries.js';
 import { readTimelineCommits, readTimelineReferences, withIssueReferences, withReferences } from './references.js';
 import type { JsonObject, JsonValue } from '../shared/json-values.js';
 import type { ProviderMutationContext, ProviderReadContext } from '../source-control/provider-contract.js';
 import type { reviewCommentPosition } from '../source-control/review-position.js';
 import type { SourceControlMutationTarget } from '@openchamber/sdk';
 import type { GiteaBody, GiteaQuery, createGiteaClient } from './client.js';
-import type { GiteaProject } from './mappers.js';
 
 export interface GiteaResourceOptions {
   origin: string;
@@ -83,21 +83,19 @@ const MAX_FULL_FILE_BYTES = 5 * 1024 * 1024;
 const COMMIT_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 interface ListStates { [state: string]: string | undefined }
 const LIST_STATES: ListStates = { open: 'open', closed: 'closed', merged: 'closed', all: 'all' };
-
 const carriesLabels = (item: Input, wanted: string[] | null | undefined) => !wanted
   || wanted.every((name) => {
     const labels = hasFields(item) ? item.labels : undefined;
     return (array(labels) ? labels : []).some((label) => hasFields(label) && label.name === name);
   });
 
-const labelFilter = (labels: ListOptions['labels'], label: string) => {
-  if (!Array.isArray(labels) || labels.length === 0) return null;
-  if (labels.some((name) => !isString(name) || name.includes(','))) {
-    throw Object.assign(new Error(`A ${label} label name cannot contain a comma`), {
-      code: 'INVALID_SOURCE_CONTROL_READ_CONTEXT', status: 400,
-    });
+const labelFilter = (labels: ListOptions['labels']) => {
+  if (!Array.isArray(labels) || labels.length === 0) return { upstream: null, wanted: null };
+  if (labels.some((name) => !isString(name))) {
+    throw Object.assign(new Error('A label name must be a string'), { code: 'INVALID_SOURCE_CONTROL_READ_CONTEXT', status: 400 });
   }
-  return labels.join(',');
+  const sendable = labels.filter((name) => !name.includes(','));
+  return { upstream: sendable.length > 0 ? sendable.join(',') : null, wanted: labels };
 };
 const REVIEW_EVENTS = Object.freeze({ approve: 'APPROVED', 'request-changes': 'REQUEST_CHANGES', comment: 'COMMENT' });
 
@@ -108,11 +106,12 @@ const malformed = (message: string) => new Error(message);
 const seg = (value: string) => encodeURIComponent(value);
 const repoPath = (repo: Repository) => `/repos/${seg(repo.owner)}/${seg(repo.name)}`;
 
+const withDismissAccess = (access: boolean | undefined) => (access === undefined ? {} : { canDismissReviews: access });
+
 function requireMapped<T>(value: T | null, message: string): T {
   if (!value) throw malformed(message);
   return value;
 }
-
 export function createGiteaResourceService({
   origin, client, resolveRepos = resolveGiteaReposFromDirectory, provider = 'gitea', providerLabel = 'Gitea', sshUrl = null,
 }: GiteaResourceOptions) {
@@ -137,7 +136,7 @@ export function createGiteaResourceService({
       if (!repos.some((known) => known.project.id === item.project.id)) repos.push(item);
     }
     const [first, ...rest] = repos;
-    if (!first) throw malformed(`No ${providerLabel} repository found for the repository remotes`);
+    if (!first) throw Object.assign(malformed(`No ${providerLabel} repository found for the repository remotes`), { code: 'GITEA_NO_REPOSITORY' });
     return [first, ...rest];
   };
 
@@ -314,9 +313,9 @@ export function createGiteaResourceService({
     }
     return target;
   };
-  const requireExpected = (expected: Coordinates, actual: Coordinates) => {
+  const requireExpected = (expected: Coordinates, actual: Coordinates, { beforeWrite = false } = {}) => {
     for (const key of ['number', 'head', 'base', 'headSha'] as const) {
-      if (expected[key] !== undefined && expected[key] !== actual[key]) throw mismatch(key);
+      if (expected[key] !== undefined && expected[key] !== actual[key]) throw beforeWrite ? notApplied(mismatch(key)) : mismatch(key);
     }
   };
   const targetRepo = (providerTarget: Repository) => ({ owner: providerTarget.owner, name: providerTarget.name });
@@ -358,7 +357,7 @@ export function createGiteaResourceService({
     return comments;
   };
 
-  return { ...giteaItemWrites({ client, targetRepo, repoPath, providerLabel, requireIssue, projectOfTarget, malformed, repoUsers }), ...createPeopleReader({ network, repoUsers, mapUser: mapGiteaUser, identity }),
+  return { ...giteaItemWrites({ client, targetRepo, repoPath, providerLabel, requireIssue, projectOfTarget, malformed, repoUsers, requirePull, requireExpected, readTargetPull }), ...createPeopleReader({ network, repoUsers, mapUser: mapGiteaUser, identity }), ...createReferenceCandidates({ client, network, readCurrentLogin, repoPath, malformed: () => malformed(`${providerLabel} returned an invalid pull request`) }),
     async changeRequestStatus(directory: string, branch: string, remote?: Remote) {
       const sources = await resolveDirectoryRepos(directory, remote);
       const targets = await withParents(sources, { requireComplete: true });
@@ -394,14 +393,13 @@ export function createGiteaResourceService({
     },
 
     async listChangeRequests(directory: string, options: ListOptions = {}) {
-      const labels = labelFilter(options.labels, providerLabel);
-      const wanted = labels === null ? null : options.labels;
+      const { upstream: labels, wanted } = labelFilter(options.labels);
       const page = options.page ?? 1;
       const { targets } = await network(directory, null, options.remote);
       const target = last(targets);
       const people = options.people ?? 'any';
       const state = options.state ?? 'open';
-      if (!labels && !options.query && people === 'any' && state !== 'merged') {
+      if (!wanted && !options.query && people === 'any' && state !== 'merged') {
         const result = await client.page(`${repoPath(target.project)}/pulls`, { state: LIST_STATES[state] ?? 'open', sort: 'recentupdate' }, { page, limit: LIST_PAGE });
         return { items: result.items.map((raw) => requirePull(raw, target.project)), page, hasMore: result.hasMore };
       }
@@ -476,30 +474,23 @@ export function createGiteaResourceService({
         changeRequest: request,
         issueComments,
         reviewComments,
+        ...readReviewContext(reviews, raw.requested_reviewers, identity, request.url),
+        ...withDismissAccess(canDismissReviews(target.raw, request.state)),
         files,
         diff: diffText,
         ci,
+        ...giteaBranchFlags(target.raw),
       };
       if (!options.includeTimeline || !commits) return context;
       return {
         ...withReferences(context, references),
         commits: commits.items,
         commitsComplete: commits.complete,
-        reviewers: (array(raw.requested_reviewers) ? raw.requested_reviewers : []).flatMap((user) => {
-          const mapped = mapGiteaUser(user, identity);
-          return mapped ? [mapped] : [];
-        }),
-        reviewerStates: mapGiteaReviewerStates(reviews, raw.requested_reviewers, identity),
-        verdicts: reviews.flatMap((review) => {
-          const mapped = mapGiteaVerdict(review, identity, request.url);
-          return mapped ? [mapped] : [];
-        }),
       };
     },
 
     async listIssues(directory: string, options: ListOptions = {}) {
-      const labels = labelFilter(options.labels, providerLabel);
-      const wanted = labels === null ? null : options.labels;
+      const { upstream: labels, wanted } = labelFilter(options.labels);
       const page = options.page ?? 1;
       const { primary } = await network(directory, null, options.remote);
       const query: GiteaQuery = { type: 'issues', state: LIST_STATES[String(options.state)] ?? 'open', q: options.query };
@@ -721,7 +712,7 @@ export function createGiteaResourceService({
       } catch (error) {
         if (hasFailureFields(error) && (statusOf(error) === 409 || statusOf(error) === 405) && expectedTarget.headSha) {
           const current = await readTargetPull(providerTarget).catch(() => null);
-          if (current && field(current.head, 'sha') !== expectedTarget.headSha) throw mismatch('headSha');
+          if (current && field(current.head, 'sha') !== expectedTarget.headSha) throw notApplied(mismatch('headSha'));
         }
         throw error;
       }
@@ -731,7 +722,7 @@ export function createGiteaResourceService({
 
     async readyChangeRequest({ providerTarget, expectedTarget }: MutationCall) {
       const current = requirePull(await readTargetPull(providerTarget), projectOfTarget(providerTarget));
-      requireExpected({ number: expectedTarget.number, headSha: expectedTarget.headSha }, current);
+      requireExpected({ number: expectedTarget.number, headSha: expectedTarget.headSha }, current, { beforeWrite: true });
       if (!current.draft) return { ready: true };
       const raw = await client.patch(`${repoPath(targetRepo(providerTarget))}/pulls/${providerTarget.number}`, { title: asReadyTitle(current.title) });
       const request = requirePull(raw, projectOfTarget(providerTarget));
@@ -740,7 +731,7 @@ export function createGiteaResourceService({
 
     async draftChangeRequest({ providerTarget, expectedTarget }: MutationCall) {
       const current = requirePull(await readTargetPull(providerTarget), projectOfTarget(providerTarget));
-      requireExpected({ number: expectedTarget.number, headSha: expectedTarget.headSha }, current);
+      requireExpected({ number: expectedTarget.number, headSha: expectedTarget.headSha }, current, { beforeWrite: true });
       if (current.draft) return { draft: true };
       const raw = await client.patch(`${repoPath(targetRepo(providerTarget))}/pulls/${providerTarget.number}`, { title: asDraftTitle(current.title) });
       const request = requirePull(raw, projectOfTarget(providerTarget));
@@ -901,6 +892,7 @@ export function createGiteaResourceService({
       if (!plainObject(raw) || !integer(raw.id)) throw malformed(`${providerLabel} returned an invalid review`);
       return { commented: body !== undefined };
     },
+    ...giteaReviewMethods(client, reviewsPath),
 
     async reviewState(directory: string, number: number, project?: Selector, remote?: Remote) {
       const { target, raw } = await findPull(directory, number, project, { remote });

@@ -6,25 +6,26 @@ import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useCallableModelProviders } from '@/hooks/useCallableModelProviders';
 import { useI18n } from '@/lib/i18n';
+import { requestOpenCodeTrust } from '@/lib/opencodeTrust';
 import { useConfigStore } from '@/stores/useConfigStore';
 import { updateDesktopSettings } from '@/lib/persistence';
 import type { WalkthroughBlockedState, WalkthroughModel } from '@/lib/walkthrough/types';
+import { useWalkthroughBlockedText } from './useWalkthroughBlockedText';
 
 interface WalkthroughBlockerProps {
   reason: WalkthroughBlockedState;
   model?: WalkthroughModel;
+  directory?: string | undefined;
   requiredChars?: number;
   availableChars?: number;
   onRetry: () => void;
   onModelSaved: () => void;
 }
 
-const modelLabel = (model?: WalkthroughModel) =>
-  model ? `${model.providerID}/${model.modelID}` : '';
-
 export const WalkthroughBlocker = ({
   reason,
   model,
+  directory,
   requiredChars,
   availableChars,
   onRetry,
@@ -57,48 +58,18 @@ export const WalkthroughBlocker = ({
     [onModelSaved, saving, t]
   );
 
+  const handleTrustReview = useCallback(async () => {
+    if (!directory) return;
+    if (await requestOpenCodeTrust(directory, { deliberate: true })) onRetry();
+  }, [directory, onRetry]);
+
   const isStructuredOutputCapable = useCallback(
     (providerId: string, modelId: string) =>
       modelsMetadata.get(`${providerId}/${modelId}`)?.structured_output !== false,
     [modelsMetadata]
   );
 
-  const label = modelLabel(model);
-
-  const description = () => {
-    if (reason === 'no-model') return t('walkthrough.blocked.noModel.description');
-    if (reason === 'empty-diff') return t('walkthrough.blocked.emptyDiff.description');
-    if (reason === 'only-generated') return t('walkthrough.blocked.onlyGenerated.description');
-    if (reason === 'server-unsupported') return t('walkthrough.blocked.serverUnsupported.description');
-    if (reason === 'output-exhausted') {
-      return label
-        ? t('walkthrough.blocked.outputExhausted.description', { model: label })
-        : t('walkthrough.blocked.outputExhausted.descriptionUnknownModel');
-    }
-    if (reason === 'structured-output-unsupported') {
-      return label
-        ? t('walkthrough.blocked.structuredOutput.description', { model: label })
-        : t('walkthrough.blocked.structuredOutput.descriptionUnknownModel');
-    }
-    if (label && requiredChars === undefined) {
-      return t('walkthrough.blocked.contextTooSmall.descriptionRefused', { model: label });
-    }
-    const required = Math.ceil((requiredChars ?? 0) / 1000);
-    const available = Math.ceil((availableChars ?? 0) / 1000);
-    return label
-      ? t('walkthrough.blocked.contextTooSmall.description', { model: label, required, available })
-      : t('walkthrough.blocked.contextTooSmall.descriptionUnknownModel', { required, available });
-  };
-
-  const title = () => {
-    if (reason === 'no-model') return t('walkthrough.blocked.noModel.title');
-    if (reason === 'empty-diff') return t('walkthrough.blocked.emptyDiff.title');
-    if (reason === 'only-generated') return t('walkthrough.blocked.onlyGenerated.title');
-    if (reason === 'server-unsupported') return t('walkthrough.blocked.serverUnsupported.title');
-    if (reason === 'output-exhausted') return t('walkthrough.blocked.outputExhausted.title');
-    if (reason === 'structured-output-unsupported') return t('walkthrough.blocked.structuredOutput.title');
-    return t('walkthrough.blocked.contextTooSmall.title');
-  };
+  const text = useWalkthroughBlockedText({ reason, model, directory, requiredChars, availableChars });
 
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
@@ -106,8 +77,14 @@ export const WalkthroughBlocker = ({
         name={reason === 'empty-diff' || reason === 'only-generated' ? 'information' : 'error-warning'}
         className="size-6 text-muted-foreground"
       />
-      <h3 className="typography-ui-label font-semibold text-foreground">{title()}</h3>
-      <p className="typography-meta max-w-md text-muted-foreground">{description()}</p>
+      <h3 className="typography-ui-label font-semibold text-foreground">{text.title}</h3>
+      <p className="typography-meta max-w-md text-muted-foreground">{text.description}</p>
+
+      {reason === 'trust-required' && directory && (
+        <Button type="button" variant="outline" size="sm" onClick={() => void handleTrustReview()}>
+          {t('chat.trustPaused.action')}
+        </Button>
+      )}
 
       {canChooseModel && (
         <div className="flex flex-col items-center gap-2 pt-2">

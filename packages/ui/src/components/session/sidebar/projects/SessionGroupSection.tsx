@@ -1,10 +1,12 @@
 import { DirectoryActionIndicator } from '../sessions/DirectoryActionIndicator';
+import { FolderFailureText } from '../list/FolderFailureText';
 import React from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { Session } from '@/lib/opencode/model';
 
 const EMPTY_FOLDERS: readonly never[] = [];
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { DeferredTooltip } from '@/components/ui/row-tooltip';
 import { Button } from '@/components/ui/button';
 import { useOpenCodeTrustPausedDirectory, useResumeOpenCodeFolder } from '@/components/projects/useOpenCodeTrustPause';
 import { Icon } from "@/components/icon/Icon";
@@ -93,8 +95,6 @@ export type SessionGroupSectionProps = {
   | 'setOpenSidebarMenuKey'
   | 'allowReselect'
   | 'onSessionSelected'
-  | 'deleteSessionConfirm'
-  | 'setDeleteSessionConfirm'
   | 'startFolderRename'
   | 'startSessionWorktreeMenuLoad'
 >;
@@ -217,8 +217,6 @@ const areGroupPropsEqual = (prev: SessionGroupSectionProps, next: SessionGroupSe
     && prev.setOpenSidebarMenuKey === next.setOpenSidebarMenuKey
     && prev.allowReselect === next.allowReselect
     && prev.onSessionSelected === next.onSessionSelected
-    && prev.deleteSessionConfirm === next.deleteSessionConfirm
-    && prev.setDeleteSessionConfirm === next.setDeleteSessionConfirm
     && prev.startFolderRename === next.startFolderRename
     && prev.startSessionWorktreeMenuLoad === next.startSessionWorktreeMenuLoad
     && prev.setFolderRenameDraft === next.setFolderRenameDraft
@@ -575,7 +573,7 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
 
   type FolderEntry = (typeof allFoldersForGroup)[number];
 
-  const renderOneFolderItem = (entry: FolderEntry, displayName: string): React.ReactNode => {
+  const renderOneFolderItem = (entry: FolderEntry): React.ReactNode => {
     const { folder, scopeKey, scopeDirectory, nodes } = entry;
     const folderSessionsForDelete = folderSessionsForDeleteById.get(folder.id) ?? [];
     const isRenamingFolder = folderRename?.folderId === folder.id && folderRename?.scopeKey === scopeKey;
@@ -586,7 +584,6 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
         {(droppableRef, isDropTarget) => (
           <SessionFolderItem
             folder={folder}
-            displayName={displayName}
             sessions={nodes}
             isCollapsed={isFolderCollapsed}
             collapsedActivityState={collapsedActivityState}
@@ -671,8 +668,6 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
                setOpenSidebarMenuKey={props.setOpenSidebarMenuKey}
                allowReselect={props.allowReselect}
                onSessionSelected={props.onSessionSelected}
-               deleteSessionConfirm={props.deleteSessionConfirm}
-              setDeleteSessionConfirm={props.setDeleteSessionConfirm}
               startFolderRename={props.startFolderRename}
               startSessionWorktreeMenuLoad={props.startSessionWorktreeMenuLoad}
              />)}
@@ -698,16 +693,15 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
     }
     const out: React.ReactNode[] = [];
     const visited = new Set<string>();
-    const visit = (entry: FolderEntry, parentPath: string) => {
+    const visit = (entry: FolderEntry) => {
       if (visited.has(entry.folder.id)) return;
       visited.add(entry.folder.id);
-      const displayName = parentPath ? `${parentPath} / ${entry.folder.name}` : entry.folder.name;
-      out.push(renderOneFolderItem(entry, displayName));
+      out.push(renderOneFolderItem(entry));
       const isFolderCollapsed = collapsedFolderIds.has(entry.folder.id);
       if (isFolderCollapsed) return;
-      (childEntriesByParentId.get(entry.folder.id) ?? []).forEach((child) => visit(child, displayName));
+      (childEntriesByParentId.get(entry.folder.id) ?? []).forEach((child) => visit(child));
     };
-    rootFolders.forEach((entry) => visit(entry, ''));
+    rootFolders.forEach((entry) => visit(entry));
     return out;
   };
   const groupHeaderRightPadding = alwaysShowActions ? 'pe-7' : cn('pe-2', '[--oc-actions-reserve:1.125rem]');
@@ -742,9 +736,7 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
     <span className="inline-flex flex-wrap items-center gap-1.5">
       {bootstrapFailure === 'os-permission'
         ? t('sessions.sidebar.group.empty.permissionDenied')
-        : sessionListFailed
-          ? t('sessions.sidebar.group.empty.loadFailed')
-          : t('sessions.sidebar.group.empty.initializationFailed')}
+        : <FolderFailureText directory={failedBootstrapDirectory} fallbackKey={sessionListFailed ? 'sessions.sidebar.group.empty.loadFailed' : 'sessions.sidebar.group.empty.initializationFailed'} />}
       {canGrantBootstrapAccess ? (
         <Button
           variant="link"
@@ -791,8 +783,6 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
      setOpenSidebarMenuKey={props.setOpenSidebarMenuKey}
      allowReselect={props.allowReselect}
      onSessionSelected={props.onSessionSelected}
-     deleteSessionConfirm={props.deleteSessionConfirm}
-     setDeleteSessionConfirm={props.setDeleteSessionConfirm}
      startFolderRename={props.startFolderRename}
      startSessionWorktreeMenuLoad={props.startSessionWorktreeMenuLoad}
    />;
@@ -1009,49 +999,43 @@ function SessionGroupSectionBase(props: SessionGroupSectionProps): React.ReactNo
         <TooltipProvider delayDuration={400}>
         {group.isArchivedBucket && allGroupSessions.length > 0 ? (
           <div className={cn('absolute inset-e-0.5 top-1/2 -translate-y-1/2 z-10', alwaysShowActions ? 'opacity-100' : 'opacity-0 group-hover/gh:opacity-100 group-has-[:focus-visible]/gh:opacity-100')}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    sessionEvents.requestDelete({
-                      sessions: allGroupSessions,
-                      mode: 'session',
-                    });
-                  }}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:text-destructive hover:bg-interactive-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label={t('sessions.sidebar.group.actions.deleteArchivedInGroupAria', { label: group.label })}
-                >
-                  <Icon name="delete-bin" className="h-3.5 w-3.5" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" sideOffset={4}><p>{t('sessions.sidebar.group.actions.deleteArchivedSessions')}</p></TooltipContent>
-            </Tooltip>
+            <DeferredTooltip label={t('sessions.sidebar.group.actions.deleteArchivedSessions')} side="bottom" sideOffset={4}>
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  sessionEvents.requestDelete({
+                    sessions: allGroupSessions,
+                    mode: 'session',
+                  });
+                }}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:text-destructive hover:bg-interactive-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t('sessions.sidebar.group.actions.deleteArchivedInGroupAria', { label: group.label })}
+              >
+                <Icon name="delete-bin" className="h-3.5 w-3.5" />
+              </button>
+            </DeferredTooltip>
           </div>
         ) : null}
         {group.directory ? (
           <div className={cn('absolute inset-e-0.5 top-1/2 -translate-y-1/2 z-10', alwaysShowActions ? 'opacity-100' : 'opacity-0 group-hover/gh:opacity-100 group-has-[:focus-visible]/gh:opacity-100')}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (projectId && projectId !== activeProjectId) setActiveProjectIdOnly(projectId);
-                    if (mobileVariant) setSessionSwitcherOpen(false);
-                    openNewSessionDraft({ selectedProjectId: projectId, directoryOverride: group.directory });
-                  }}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-interactive-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-label={t('sessions.sidebar.group.actions.newDraftInGroupAria', { label: group.label })}
-                 >
-                   <Icon name="add" className="h-4 w-4" />
-                 </button>
-               </TooltipTrigger>
-               <TooltipContent side="bottom" sideOffset={4}><p>{t('sessions.sidebar.project.actions.newDraftSession')}</p></TooltipContent>
-             </Tooltip>
-           </div>
-         ) : null}
+            <DeferredTooltip label={t('sessions.sidebar.project.actions.newDraftSession')} side="bottom" sideOffset={4}>
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (projectId && projectId !== activeProjectId) setActiveProjectIdOnly(projectId);
+                  if (mobileVariant) setSessionSwitcherOpen(false);
+                  openNewSessionDraft({ selectedProjectId: projectId, directoryOverride: group.directory });
+                }}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-interactive-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t('sessions.sidebar.group.actions.newDraftInGroupAria', { label: group.label })}
+              >
+                <Icon name="add" className="h-4 w-4" />
+              </button>
+            </DeferredTooltip>
+          </div>
+        ) : null}
         </TooltipProvider>
       </div>
       {!isCollapsed && renderBody ? <div className={cn('oc-group-body', groupBodyPaddingClass)}>{body}</div> : null}

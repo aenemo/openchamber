@@ -61,7 +61,8 @@ describe('extension files by grant', () => {
 
     const html = await request(app).get(`/api/guest-files/${grant}/index.html`).set('Host', 'oc.example.com').expect(200);
     expect(html.headers['content-security-policy']).toMatch(/^sandbox allow-scripts; default-src 'none';/);
-    expect(html.headers['content-security-policy']).toContain(`connect-src oc.example.com/api/guest-files/${grant}/`);
+    expect(html.headers['content-security-policy']).toContain(`connect-src http://oc.example.com/api/guest-files/${grant}/`);
+    expect(html.headers['content-security-policy']).toContain(`script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' 'self' http://oc.example.com/api/guest-files/${grant}/ data: blob:`);
     expect(html.headers['access-control-allow-origin']).toBe('null');
     // Nothing is appended: relative URLs resolve under the grant on their own.
     expect(html.text).toContain('src="main.js"');
@@ -79,6 +80,26 @@ describe('extension files by grant', () => {
     await request(app).get('/api/guest-files/frame-test/index.html').expect(403);
     await request(app).get(`/api/guest-files/${grant}/..%2Fsecret.txt`).expect(404);
     await request(app).get(`/api/guest-files/${grant}/../secret.txt`).expect(404);
+  });
+
+  test('OPENCHAMBER_GUEST_FRAME_INLINE answers inline only to a client that asks for it', async () => {
+    const { app } = await installedPanel();
+    process.env.OPENCHAMBER_GUEST_FRAME_INLINE = '1';
+    try {
+      const response = await request(app).post('/api/guests/frame-test/frame-grant?inline=1').expect(200);
+      expect(response.body).toEqual({ inline: true });
+      await request(app).post('/api/guests/not-installed/frame-grant?inline=1').expect(404);
+
+      const legacy = await request(app).post('/api/guests/frame-test/frame-grant').expect(200);
+      expect(legacy.body).toEqual({ grant: expect.any(String), expiresAt: expect.any(Number) });
+      await request(app).get(`/api/guest-files/${legacy.body.grant}/index.html`).expect(200);
+    } finally {
+      delete process.env.OPENCHAMBER_GUEST_FRAME_INLINE;
+    }
+
+    const flagOff = await request(app).post('/api/guests/frame-test/frame-grant?inline=1').expect(200);
+    expect(flagOff.body).toEqual({ grant: expect.any(String), expiresAt: expect.any(Number) });
+    await request(app).get(`/api/guest-files/${flagOff.body.grant}/index.html`).expect(200);
   });
 
   test('only an installed extension with a page gets a grant, and removing it closes the grant', async () => {

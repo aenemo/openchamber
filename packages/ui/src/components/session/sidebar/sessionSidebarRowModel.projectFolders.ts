@@ -3,11 +3,13 @@ import type { ProjectSection } from './projects/sessionProjectRender';
 import { buildGroupRenderDescriptors, type GroupRenderDescriptor } from './projects/sessionProjectRender';
 import { buildProjectFolderTree, type ProjectFolder, type ProjectFolderNode } from '@/lib/projectFolders/tree';
 import { isGroupWork } from './works/sidebarWorks';
+import { splitSessionWorktrees } from './sessionRowWorktrees';
+import { collectGroupActivityNodes } from './sessions/collapsedActivityState';
+import type { WorktreeInFolder } from './sessionSidebarEntries';
 import type {
   GroupPlacement,
   SessionSidebarRow,
   SessionSidebarStickyHeader,
-  WorktreeInFolder,
 } from './sessionSidebarRowModel';
 
 export type ProjectsCaption = {
@@ -26,6 +28,7 @@ type ProjectFolderRowsHost = {
     collapsedProjectFolders?: ReadonlyArray<string> | ReadonlySet<string> | undefined;
     projectFolders?: readonly ProjectFolder[] | undefined;
     projectFolderIdByProjectId?: ReadonlyMap<string, string | null> | undefined;
+    sessionRows?: boolean | undefined;
   };
   rows: readonly SessionSidebarRow[];
   push: (row: SessionSidebarRow) => void;
@@ -33,6 +36,7 @@ type ProjectFolderRowsHost = {
   sectionHeaderEstimateSize: number;
   projectsCaptionCollapseKey: string;
   projectPlacement: GroupPlacement;
+  movedSessionIds: ReadonlySet<string>;
   movedGroupKeys: ReadonlySet<string>;
   collectFiledWorktrees: (descriptors: GroupRenderDescriptor[]) => Map<string, WorktreeInFolder>;
   appendGroup: (
@@ -44,9 +48,14 @@ type ProjectFolderRowsHost = {
     placement: GroupPlacement,
     worktreesByMemberId: ReadonlyMap<string, WorktreeInFolder> | undefined,
     listedWorktrees?: readonly WorktreeInFolder[],
+    sessionWorktrees?: readonly WorktreeInFolder[],
   ) => void;
 };
-export const appendProjectsCaption = (host: ProjectFolderRowsHost, caption: ProjectsCaption): boolean => {
+export const appendProjectsCaption = (
+  host: ProjectFolderRowsHost,
+  caption: ProjectsCaption,
+  projectSections: readonly ProjectSection[],
+): boolean => {
   const collapseKey = caption.key === 'projects' ? host.projectsCaptionCollapseKey : caption.key;
   const captionCollapsed = host.args.collapsedActivities.has(collapseKey);
   host.push({
@@ -57,6 +66,13 @@ export const appendProjectsCaption = (host: ProjectFolderRowsHost, caption: Proj
     collapsed: captionCollapsed,
     label: caption.label,
     preview: caption.preview,
+    collapsedNodes: captionCollapsed
+      ? projectSections.flatMap((section) => collectGroupActivityNodes(section.groups, {
+        projectId: section.project.id,
+        movedSessionIds: host.movedSessionIds,
+        movedGroupKeys: host.movedGroupKeys,
+      }))
+      : undefined,
   });
   return captionCollapsed;
 };
@@ -77,6 +93,13 @@ export const appendProjectSectionRows = (host: ProjectFolderRowsHost, section: P
       section,
       collapsed: projectCollapsed,
       depth: projectDepth,
+      collapsedNodes: projectCollapsed
+        ? collectGroupActivityNodes(section.groups, {
+          projectId: section.project.id,
+          movedSessionIds: host.movedSessionIds,
+          movedGroupKeys: host.movedGroupKeys,
+        })
+        : undefined,
     });
     host.stickyHeaders.push(Object.freeze({ rowIndex, kind: 'project', id: section.project.id }));
   }
@@ -89,6 +112,7 @@ export const appendProjectSectionRows = (host: ProjectFolderRowsHost, section: P
       && !host.movedGroupKeys.has(descriptor.groupKey) && !filedGroupKeys.has(descriptor.groupKey))
     .map((descriptor): WorktreeInFolder => ({ group: descriptor.group, groupKey: descriptor.groupKey })) : [];
   const listedGroupKeys = new Set(listedWorktrees.map((entry) => entry.groupKey));
+  const worktreeLists = splitSessionWorktrees(listedWorktrees, host.args.sessionRows);
   for (const descriptor of descriptors) {
     if (host.movedGroupKeys.has(descriptor.groupKey) || filedGroupKeys.has(descriptor.groupKey) || listedGroupKeys.has(descriptor.groupKey)) continue;
     host.appendGroup(
@@ -99,7 +123,8 @@ export const appendProjectSectionRows = (host: ProjectFolderRowsHost, section: P
       undefined,
       placement,
       descriptor.group.isMain ? worktreesByMemberId : undefined,
-      descriptor.group.isMain ? listedWorktrees : undefined,
+      descriptor.group.isMain ? worktreeLists.grouped : undefined,
+      descriptor.group.isMain ? worktreeLists.ungrouped : undefined,
     );
   }
 };

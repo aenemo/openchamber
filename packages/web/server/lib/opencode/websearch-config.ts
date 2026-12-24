@@ -9,12 +9,14 @@ import {
 import {
   findWebSearchProjectOverride,
   writeCompactionSettings,
+  writeExperimentalFlag,
   writeWarmingDuration,
   writeWarmingEnabled,
   writeWebSearchSelection,
 } from './config-v2.js';
-import type { CompactionUpdate, WebSearchSelection } from './config-v2.js';
+import type { CompactionUpdate, ExperimentalConfigFlag, WebSearchSelection } from './config-v2.js';
 import type { OpenCodeConfigLayer } from './config-files.js';
+import { readVideoModel, writeVideoModel } from './video-model-config.js';
 
 export function setWebSearchSelection(selection: WebSearchSelection) {
   const layers = readConfigLayers(null);
@@ -22,6 +24,17 @@ export function setWebSearchSelection(selection: WebSearchSelection) {
   const changed = writeWebSearchSelection(target.config, selection);
   if (changed) writeConfig(target.config, target.path);
   return { path: target.path, changed };
+}
+
+export function getVideoModel() {
+  return readVideoModel(getJsonWriteTarget(readConfigLayers(null), AGENT_SCOPE.USER).config);
+}
+
+export function setVideoModel(model: string | null) {
+  const target = getJsonWriteTarget(readConfigLayers(null), AGENT_SCOPE.USER);
+  const changed = writeVideoModel(target.config, model);
+  if (changed) writeConfig(target.config, target.path);
+  return { changed };
 }
 
 export function setWarmingEnabled(enabled: boolean) {
@@ -44,6 +57,14 @@ export function setCompactionSettings(update: CompactionUpdate) {
   const layers = readConfigLayers(null);
   const target = getJsonWriteTarget(layers, AGENT_SCOPE.USER);
   const changed = writeCompactionSettings(target.config, update);
+  if (changed) writeConfig(target.config, target.path);
+  return { path: target.path, changed };
+}
+
+export function setExperimentalFlag(flag: ExperimentalConfigFlag, enabled: boolean) {
+  const layers = readConfigLayers(null);
+  const target = getJsonWriteTarget(layers, AGENT_SCOPE.USER);
+  const changed = writeExperimentalFlag(target.config, flag, enabled);
   if (changed) writeConfig(target.config, target.path);
   return { path: target.path, changed };
 }

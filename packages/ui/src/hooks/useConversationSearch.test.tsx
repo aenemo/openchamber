@@ -86,7 +86,6 @@ const setup = async () => {
   const previousRuntime = { apiBaseUrl: getRuntimeApiBaseUrl(), runtimeKey: getRuntimeKey() };
 
   const previousMessageSearch = useUIStore.getState().messageSearchEnabled;
-  const previousMessageSearchReasoning = useUIStore.getState().messageSearchReasoningEnabled;
   const previousShowReasoningTraces = useUIStore.getState().showReasoningTraces;
   useUIStore.setState({ messageSearchEnabled: true });
 
@@ -144,9 +143,6 @@ const setup = async () => {
   const setMessageSearch = async (value: boolean) => {
     await act(async () => { useUIStore.setState({ messageSearchEnabled: value }); });
   };
-  const setReasoning = async (messageSearchReasoningEnabled: boolean, showReasoningTraces: boolean) => {
-    await act(async () => { useUIStore.setState({ messageSearchReasoningEnabled, showReasoningTraces }); });
-  };
   const setVSCodeRuntime = () => {
     Object.defineProperty(dom, '__OPENCHAMBER_RUNTIME_APIS__', { configurable: true, value: { runtime: { isVSCode: true } } });
   };
@@ -158,7 +154,7 @@ const setup = async () => {
     if (getRuntimeKey() !== previousRuntime.runtimeKey || getRuntimeApiBaseUrl() !== previousRuntime.apiBaseUrl) {
       switchRuntimeEndpoint({ apiBaseUrl: previousRuntime.apiBaseUrl, runtimeKey: previousRuntime.runtimeKey });
     }
-    useUIStore.setState({ messageSearchEnabled: previousMessageSearch, messageSearchReasoningEnabled: previousMessageSearchReasoning, showReasoningTraces: previousShowReasoningTraces });
+    useUIStore.setState({ messageSearchEnabled: previousMessageSearch, showReasoningTraces: previousShowReasoningTraces });
     for (const [name, descriptor] of originals) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
       else Reflect.deleteProperty(globalThis, name);
@@ -167,7 +163,7 @@ const setup = async () => {
   };
 
   return {
-    state, render, pendingDelays, fireTimers, loadMore, respond, fail, settle, drain, setMessageSearch, setReasoning, dispose,
+    state, render, pendingDelays, fireTimers, loadMore, respond, fail, settle, drain, setMessageSearch, dispose,
     contentRequests, statusRequests,
     setVSCodeRuntime,
     switchRuntimeEndpoint, getRuntimeKey,
@@ -278,29 +274,6 @@ test('a stale loadMore answer never reaches a newer query, and loadMore does not
 
     await f.respond(f.contentRequests[1], page([hit('ses_2')]));
     expect(ids(f.state().results)).toEqual([]);
-  } finally {
-    await f.dispose();
-  }
-});
-
-test('content requests use reasoning only when both reasoning settings allow it', async () => {
-  const f = await setup();
-  try {
-    await f.setReasoning(true, true);
-    await f.render({ metadataItems: NO_ITEMS, author: 'reasoning' });
-    await f.fireTimers(DEBOUNCE_MS);
-    expect(f.contentRequests[0].url.searchParams.get('role')).toBe('reasoning');
-    expect(f.contentRequests[0].url.searchParams.get('reasoning')).toBeNull();
-    await f.respond(f.contentRequests[0], page([hit('ses_1')], { next: 'cursor-1' }));
-    await f.loadMore();
-    expect(f.contentRequests[1].url.searchParams.get('role')).toBe('reasoning');
-    expect(f.contentRequests[1].url.searchParams.get('reasoning')).toBeNull();
-
-    await f.setReasoning(true, false);
-    expect(f.contentRequests[1].signal?.aborted).toBe(true);
-    await f.fireTimers(DEBOUNCE_MS);
-    expect(f.contentRequests[2].url.searchParams.get('role')).toBeNull();
-    expect(f.contentRequests[2].url.searchParams.get('reasoning')).toBe('0');
   } finally {
     await f.dispose();
   }
@@ -546,6 +519,30 @@ test('content-only hits outside admitted directories are dropped, and paging sti
     expect(ids(f.state().results)).toEqual(['ses_ok', 'ses_more']);
     expect(f.state().contentStatus).toEqual({ kind: 'ready', indexing: null, lifecycleComplete: true, hasMore: false, pageError: false });
   } finally {
+    await f.dispose();
+  }
+});
+
+test('a message hit in a session waiting on its delete is dropped, on later pages too, until it is kept', async () => {
+  const f = await setup();
+  const { hideSessionsUntilSettled } = await import('@/sync/session-optimistic-edits');
+  let release = () => {};
+  try {
+    await f.render({ metadataItems: NO_ITEMS });
+    await f.fireTimers(DEBOUNCE_MS);
+    await f.respond(f.contentRequests[0], page([hit('ses_going'), hit('ses_ok')], { next: 'cursor-1' }));
+    expect(ids(f.state().results)).toEqual(['ses_going', 'ses_ok']);
+
+    await act(async () => { release = hideSessionsUntilSettled(['ses_going', 'ses_going_2']); });
+    expect(ids(f.state().results)).toEqual(['ses_ok']);
+    await f.loadMore();
+    await f.respond(f.contentRequests[1], page([hit('ses_going_2'), hit('ses_more')]));
+    expect(ids(f.state().results)).toEqual(['ses_ok', 'ses_more']);
+
+    await act(async () => release());
+    expect(ids(f.state().results)).toEqual(['ses_going', 'ses_ok', 'ses_going_2', 'ses_more']);
+  } finally {
+    release();
     await f.dispose();
   }
 });

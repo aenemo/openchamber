@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { create } from 'zustand';
 import type { SyncEvent } from '@/lib/opencode/events';
 import type { Session, SessionStatus } from '@/lib/opencode/model';
@@ -13,8 +14,8 @@ import {
   type SessionActivityTimingMutation,
 } from './session-activity-timing';
 import { countSyncPerformance } from './performance-diagnostics';
-import { hasRunningShell, useBackgroundShellsStore } from './background-shells';
-import { hasRunningImage, useBackgroundImagesStore } from './background-images';
+import { useBackgroundShellsStore } from './background-shells';
+import { useBackgroundImagesStore } from './background-images';
 import { useWorkflowActivityStore } from './workflow-activity';
 import { usePrWatchStore } from './pr-watch';
 import { useExtensionWaitsStore } from './extension-waits';
@@ -83,11 +84,26 @@ const forEachAncestorId = (sessionId: string, visit: (ancestorId: string) => voi
   }
 };
 
-export const hasActiveSubagent = (sessionId: string, activeSessionIds: ReadonlySet<string>, resolveParentId: SessionParentResolver = resolveSessionParentId): boolean => {
-  for (const activeId of activeSessionIds) {
-    if (activeId === sessionId) continue;
+export const collectSessionAndAncestorIds = (
+  sessionId: string,
+  resolveParentId: SessionParentResolver = resolveSessionParentId,
+): string[] => {
+  const ids = [sessionId];
+  forEachAncestorId(sessionId, (ancestorId) => {
+    ids.push(ancestorId);
+  }, resolveParentId);
+  return ids;
+};
+
+const hasDescendantIn = (
+  sessionId: string,
+  candidateIds: Iterable<string>,
+  resolveParentId: SessionParentResolver = resolveSessionParentId,
+): boolean => {
+  for (const candidateId of candidateIds) {
+    if (candidateId === sessionId) continue;
     let found = false;
-    forEachAncestorId(activeId, (ancestorId) => {
+    forEachAncestorId(candidateId, (ancestorId) => {
       if (ancestorId === sessionId) found = true;
     }, resolveParentId);
     if (found) return true;
@@ -95,71 +111,283 @@ export const hasActiveSubagent = (sessionId: string, activeSessionIds: ReadonlyS
   return false;
 };
 
-const withBackgroundWork = (activeSessionIds: ReadonlySet<string>): ReadonlySet<string> => {
+const hasSelfOrDescendant = (
+  sessionId: string,
+  candidates: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+  resolveParentId: SessionParentResolver = resolveSessionParentId,
+): boolean => (
+  !!sessionId && candidates.size > 0 && (candidates.has(sessionId) || hasDescendantIn(sessionId, candidates.keys(), resolveParentId))
+);
+
+export const hasActiveSubagent = (
+  sessionId: string,
+  activeSessionIds: ReadonlySet<string>,
+  resolveParentId: SessionParentResolver = resolveSessionParentId,
+): boolean => !!sessionId && activeSessionIds.size > 0 && hasDescendantIn(sessionId, activeSessionIds, resolveParentId);
+
+const withRunningBackgroundWork = (activeSessionIds: ReadonlySet<string>): ReadonlySet<string> => {
   let extended: Set<string> | null = null;
   const add = (sessionId: string): void => {
     if (activeSessionIds.has(sessionId)) return;
     extended ??= new Set(activeSessionIds);
     extended.add(sessionId);
   };
+  const addWithAncestors = (sessionId: string): void => {
+    add(sessionId);
+    forEachAncestorId(sessionId, add);
+  };
   for (const activeId of activeSessionIds) forEachAncestorId(activeId, add);
-  for (const sessionId of useBackgroundShellsStore.getState().sessionIds) add(sessionId);
-  for (const sessionId of useBackgroundImagesStore.getState().sessionIds) add(sessionId);
-  for (const sessionId of usePrWatchStore.getState().bySession.keys()) add(sessionId);
-  for (const sessionId of useExtensionWaitsStore.getState().bySession.keys()) add(sessionId);
+  for (const sessionId of useWorkflowActivityStore.getState().runningSessionIds) addWithAncestors(sessionId);
+  for (const sessionId of useBackgroundShellsStore.getState().sessionIds) addWithAncestors(sessionId);
+  for (const sessionId of useBackgroundImagesStore.getState().sessionIds) addWithAncestors(sessionId);
   return extended ?? activeSessionIds;
 };
 
-export const hasBackgroundWork = (sessionId: string, activeSessionIds: ReadonlySet<string>): boolean => (
+export const hasRunningBackgroundWork = (sessionId: string, activeSessionIds: ReadonlySet<string>): boolean => (
   hasActiveSubagent(sessionId, activeSessionIds)
-  || hasRunningShell(sessionId)
-  || hasRunningImage(sessionId)
-  || usePrWatchStore.getState().bySession.has(sessionId)
-  || useExtensionWaitsStore.getState().bySession.has(sessionId)
+  || hasSelfOrDescendant(sessionId, useWorkflowActivityStore.getState().runningSessionIds)
+  || hasSelfOrDescendant(sessionId, useBackgroundShellsStore.getState().sessionIds)
+  || hasSelfOrDescendant(sessionId, useBackgroundImagesStore.getState().sessionIds)
 );
 
-type SessionTurnActivity = 'running' | 'workflow' | 'subagent' | 'shell' | 'image' | 'pullRequest' | 'extensionWait';
+export const hasBackgroundWork = (sessionId: string, activeSessionIds: ReadonlySet<string>): boolean => (
+  hasRunningBackgroundWork(sessionId, activeSessionIds)
+  || hasSelfOrDescendant(sessionId, usePrWatchStore.getState().bySession)
+  || hasSelfOrDescendant(sessionId, useExtensionWaitsStore.getState().bySession)
+);
+
+type SessionTurnActivity = 'running' | 'workflow' | 'subagent' | 'shell' | 'image' | 'video' | 'pullRequest' | 'extensionWait';
 
 export const resolveSessionTurnActivity = (
   status: 'running' | 'subagent' | null,
   workflowRunning: boolean,
   waitingOnShell: boolean,
   waitingOnPullRequest = false,
-  waitingOnImage = false,
+  waitingOnMedia: boolean | 'video' = false,
   waitingOnExtension = false,
 ): SessionTurnActivity | null => {
   if (status === 'running') return status;
   if (workflowRunning) return 'workflow';
   if (status) return status;
   if (waitingOnShell) return 'shell';
-  if (waitingOnImage) return 'image';
+  if (waitingOnMedia) return waitingOnMedia === 'video' ? 'video' : 'image';
   if (waitingOnPullRequest) return 'pullRequest';
   return waitingOnExtension ? 'extensionWait' : null;
 };
 
-export const useSessionTurnActivity = (sessionId: string): SessionTurnActivity | null => {
-  const status = useGlobalSessionStatusStore((state): 'running' | 'subagent' | null => {
-    if (state.activeSessionIds.has(sessionId)) return 'running';
-    return hasActiveSubagent(sessionId, state.activeSessionIds) ? 'subagent' : null;
-  });
-  const workflowRunning = useWorkflowActivityStore((state) => state.runningSessionIds.has(sessionId));
-  const waitingOnShell = useBackgroundShellsStore((state) => state.sessionIds.has(sessionId));
-  const waitingOnImage = useBackgroundImagesStore((state) => state.sessionIds.has(sessionId));
-  const waitingOnPullRequest = usePrWatchStore((state) => state.bySession.has(sessionId));
-  const waitingOnExtension = useExtensionWaitsStore((state) => state.bySession.has(sessionId));
-  return resolveSessionTurnActivity(status, workflowRunning, waitingOnShell, waitingOnPullRequest, waitingOnImage, waitingOnExtension);
+type SessionStatusActivity = 'running' | 'subagent' | null;
+type SessionStatusSnapshot = '' | `running:${string}` | `subagent:${string}`;
+type SessionTurnActivityDetails = {
+  activity: SessionTurnActivity | null;
+  sourceSessionId: string | null;
 };
 
-export const useFirstSessionWithOpenTurn = (sessionIds: readonly string[]): string | null => {
-  const inTurn = useGlobalSessionStatusStore((state) => (
-    sessionIds.find((id) => state.activeSessionIds.has(id) || hasActiveSubagent(id, state.activeSessionIds)) ?? null
+const relatedStatusSnapshot = (
+  sessionId: string,
+  relatedSessionId: string | null,
+  activeSessionIds: ReadonlySet<string>,
+): SessionStatusSnapshot => {
+  if (activeSessionIds.has(sessionId)) return `running:${sessionId}`;
+  if (relatedSessionId && activeSessionIds.has(relatedSessionId)) return `running:${relatedSessionId}`;
+  if (hasActiveSubagent(sessionId, activeSessionIds)) return 'subagent:';
+  if (relatedSessionId && hasActiveSubagent(relatedSessionId, activeSessionIds)) {
+    return `subagent:${relatedSessionId}`;
+  }
+  return '';
+};
+
+const WAITING_OWN_SOURCE = '\0own';
+
+const relatedWaitingSource = (
+  sessionId: string,
+  relatedSessionId: string | null,
+  candidates: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+): string => {
+  if (hasSelfOrDescendant(sessionId, candidates)) return WAITING_OWN_SOURCE;
+  if (relatedSessionId && hasSelfOrDescendant(relatedSessionId, candidates)) return relatedSessionId;
+  return '';
+};
+
+const waitingSourceSessionId = (source: string): string | null => (
+  source && source !== WAITING_OWN_SOURCE ? source : null
+);
+
+export const useSessionTurnActivityDetails = (
+  sessionId: string,
+  relatedSessionId?: string | null,
+): SessionTurnActivityDetails => {
+  const relatedId = relatedSessionId && relatedSessionId !== sessionId ? relatedSessionId : null;
+  const statusSnapshot = useGlobalSessionStatusStore((state) => relatedStatusSnapshot(sessionId, relatedId, state.activeSessionIds));
+  const status: SessionStatusActivity = statusSnapshot.startsWith('running:')
+    ? 'running'
+    : statusSnapshot.startsWith('subagent:')
+      ? 'subagent'
+      : null;
+  const statusSourceId = status ? statusSnapshot.slice(status.length + 1) : '';
+  const workflowSource = useWorkflowActivityStore((state) => (
+    status === 'running' ? '' : relatedWaitingSource(sessionId, relatedId, state.runningSessionIds)
   ));
-  const inWorkflow = useWorkflowActivityStore((state) => sessionIds.find((id) => state.runningSessionIds.has(id)) ?? null);
-  const onShell = useBackgroundShellsStore((state) => sessionIds.find((id) => state.sessionIds.has(id)) ?? null);
-  const onImage = useBackgroundImagesStore((state) => sessionIds.find((id) => state.sessionIds.has(id)) ?? null);
-  const onPullRequest = usePrWatchStore((state) => sessionIds.find((id) => state.bySession.has(id)) ?? null);
-  const onExtension = useExtensionWaitsStore((state) => sessionIds.find((id) => state.bySession.has(id)) ?? null);
+  const workflowRunning = workflowSource !== '';
+  const skipLower = status !== null || workflowRunning;
+  const shellSource = useBackgroundShellsStore((state) => (
+    skipLower ? '' : relatedWaitingSource(sessionId, relatedId, state.sessionIds)
+  ));
+  const waitingOnShell = shellSource !== '';
+  const mediaSource = useBackgroundImagesStore((state) => (
+    skipLower || waitingOnShell ? '' : relatedWaitingSource(sessionId, relatedId, state.sessionIds)
+  ));
+  const waitingOnMedia = mediaSource !== '';
+  const waitingOnVideo = useBackgroundImagesStore((state) => (
+    waitingOnMedia && hasSelfOrDescendant(waitingSourceSessionId(mediaSource) ?? sessionId, state.videoSessionIds)
+  ));
+  const pullRequestSource = usePrWatchStore((state) => (
+    skipLower || waitingOnShell || waitingOnMedia
+      ? ''
+      : relatedWaitingSource(sessionId, relatedId, state.bySession)
+  ));
+  const waitingOnPullRequest = pullRequestSource !== '';
+  const extensionSource = useExtensionWaitsStore((state) => (
+    skipLower || waitingOnShell || waitingOnMedia || waitingOnPullRequest
+      ? ''
+      : relatedWaitingSource(sessionId, relatedId, state.bySession)
+  ));
+  const waitingOnExtension = extensionSource !== '';
+  const activity = resolveSessionTurnActivity(
+    status,
+    workflowRunning,
+    waitingOnShell,
+    waitingOnPullRequest,
+    waitingOnVideo ? 'video' : waitingOnMedia,
+    waitingOnExtension,
+  );
+  const waitingSource = activity === 'workflow'
+    ? workflowSource
+    : activity === 'shell'
+      ? shellSource
+      : activity === 'image' || activity === 'video'
+        ? mediaSource
+        : activity === 'pullRequest'
+          ? pullRequestSource
+          : activity === 'extensionWait'
+            ? extensionSource
+            : '';
+  const sourceSessionId = activity === 'running' || activity === 'subagent'
+    ? statusSourceId || null
+    : waitingSourceSessionId(waitingSource);
+  return {
+    activity,
+    sourceSessionId,
+  };
+};
+
+export const useSessionTurnActivity = (sessionId: string, relatedSessionId?: string | null): SessionTurnActivity | null => (
+  useSessionTurnActivityDetails(sessionId, relatedSessionId).activity
+);
+
+const joinMatching = (sessionIds: readonly string[], match: (sessionId: string) => boolean): string => {
+  let result = '';
+  for (const sessionId of sessionIds) {
+    if (!match(sessionId)) continue;
+    result = result ? `${result}\n${sessionId}` : sessionId;
+  }
+  return result;
+};
+
+type LinkedSessionIds = ReadonlyMap<string, readonly string[]>;
+
+const NO_SESSION_IDS: readonly string[] = [];
+
+const useStandInForks = (linkedSessionIds: LinkedSessionIds | undefined): LinkedSessionIds | undefined => {
+  const ownerIds = useMemo(() => (linkedSessionIds ? [...linkedSessionIds.keys()] : NO_SESSION_IDS), [linkedSessionIds]);
+  const inWorkflow = useWorkflowActivityStore((state) => (
+    joinMatching(ownerIds, (id) => hasSelfOrDescendant(id, state.runningSessionIds))
+  ));
+  const onShell = useBackgroundShellsStore((state) => (
+    joinMatching(ownerIds, (id) => hasSelfOrDescendant(id, state.sessionIds))
+  ));
+  const onImage = useBackgroundImagesStore((state) => (
+    joinMatching(ownerIds, (id) => hasSelfOrDescendant(id, state.sessionIds))
+  ));
+  return useMemo(() => {
+    if (!linkedSessionIds || (!inWorkflow && !onShell && !onImage)) return linkedSessionIds;
+    const held = new Set([inWorkflow, onShell, onImage].flatMap((joined) => joined.split('\n')));
+    return new Map([...linkedSessionIds].filter(([ownerId]) => !held.has(ownerId)));
+  }, [inWorkflow, linkedSessionIds, onImage, onShell]);
+};
+
+const findOpenTurn = (
+  sessionIds: readonly string[],
+  linkedSessionIds: LinkedSessionIds | undefined,
+  candidates: ReadonlySet<string> | ReadonlyMap<string, unknown>,
+): string | null => {
+  for (const sessionId of sessionIds) {
+    if (hasSelfOrDescendant(sessionId, candidates)) return sessionId;
+    const forkId = linkedSessionIds?.get(sessionId)?.find((id) => hasSelfOrDescendant(id, candidates));
+    if (forkId) return forkId;
+  }
+  return null;
+};
+
+export const useFirstSessionWithOpenTurn = (
+  sessionIds: readonly string[],
+  linkedSessionIds?: LinkedSessionIds,
+): string | null => {
+  const forks = useStandInForks(linkedSessionIds);
+  const inTurn = useGlobalSessionStatusStore((state) => (
+    findOpenTurn(sessionIds, forks, state.activeSessionIds)
+  ));
+  const inWorkflow = useWorkflowActivityStore((state) => (
+    inTurn ? null : findOpenTurn(sessionIds, forks, state.runningSessionIds)
+  ));
+  const onShell = useBackgroundShellsStore((state) => (
+    inTurn || inWorkflow ? null : findOpenTurn(sessionIds, forks, state.sessionIds)
+  ));
+  const onImage = useBackgroundImagesStore((state) => (
+    inTurn || inWorkflow || onShell ? null : findOpenTurn(sessionIds, forks, state.sessionIds)
+  ));
+  const onPullRequest = usePrWatchStore((state) => (
+    inTurn || inWorkflow || onShell || onImage ? null : findOpenTurn(sessionIds, forks, state.bySession)
+  ));
+  const onExtension = useExtensionWaitsStore((state) => (
+    inTurn || inWorkflow || onShell || onImage || onPullRequest
+      ? null
+      : findOpenTurn(sessionIds, forks, state.bySession)
+  ));
   return inTurn ?? inWorkflow ?? onShell ?? onImage ?? onPullRequest ?? onExtension;
+};
+
+const EMPTY_BACKGROUND_WORK_IDS: ReadonlySet<string> = new Set();
+
+export const useBackgroundWorkSessionIds = (sessionIds: readonly string[]): ReadonlySet<string> => {
+  const withSubagent = useGlobalSessionStatusStore((state) => (
+    joinMatching(sessionIds, (id) => hasActiveSubagent(id, state.activeSessionIds))
+  ));
+  const withWorkflow = useWorkflowActivityStore((state) => (
+    joinMatching(sessionIds, (id) => hasSelfOrDescendant(id, state.runningSessionIds))
+  ));
+  const withShell = useBackgroundShellsStore((state) => (
+    joinMatching(sessionIds, (id) => hasSelfOrDescendant(id, state.sessionIds))
+  ));
+  const withImage = useBackgroundImagesStore((state) => (
+    joinMatching(sessionIds, (id) => hasSelfOrDescendant(id, state.sessionIds))
+  ));
+  const withPullRequest = usePrWatchStore((state) => (
+    joinMatching(sessionIds, (id) => hasSelfOrDescendant(id, state.bySession))
+  ));
+  const withExtension = useExtensionWaitsStore((state) => (
+    joinMatching(sessionIds, (id) => hasSelfOrDescendant(id, state.bySession))
+  ));
+  return useMemo(() => {
+    if (!withSubagent && !withWorkflow && !withShell && !withImage && !withPullRequest && !withExtension) {
+      return EMPTY_BACKGROUND_WORK_IDS;
+    }
+    const ids = new Set<string>();
+    for (const joined of [withSubagent, withWorkflow, withShell, withImage, withPullRequest, withExtension]) {
+      if (!joined) continue;
+      for (const id of joined.split('\n')) ids.add(id);
+    }
+    return ids;
+  }, [withExtension, withImage, withPullRequest, withShell, withSubagent, withWorkflow]);
 };
 
 export const collectOpenTurnSessionIds = (
@@ -167,23 +395,37 @@ export const collectOpenTurnSessionIds = (
   waitingSessionIds: readonly Iterable<string>[],
 ): ReadonlySet<string> => {
   const open = new Set(activeSessionIds);
-  for (const activeId of activeSessionIds) forEachAncestorId(activeId, (ancestorId) => open.add(ancestorId));
+  const addAncestors = (sessionId: string): void => forEachAncestorId(sessionId, (ancestorId) => open.add(ancestorId));
+  for (const activeId of activeSessionIds) addAncestors(activeId);
   for (const sessionIds of waitingSessionIds) {
-    for (const sessionId of sessionIds) open.add(sessionId);
+    for (const sessionId of sessionIds) {
+      open.add(sessionId);
+      addAncestors(sessionId);
+    }
   }
   return open;
 };
 
 const settleSessionsWithoutBackgroundWork = (sessionIds: Iterable<string>, stillWaiting: (sessionId: string) => boolean): void => {
   const { activeSessionIds } = useGlobalSessionStatusStore.getState();
-  const timingMutations: SessionActivityTimingMutation[] = [];
+  const candidates = new Set<string>();
   for (const sessionId of sessionIds) {
     if (stillWaiting(sessionId)) continue;
-    if (activeSessionIds.has(sessionId) || hasBackgroundWork(sessionId, activeSessionIds)) continue;
+    candidates.add(sessionId);
+    forEachAncestorId(sessionId, (ancestorId) => candidates.add(ancestorId));
+  }
+  const timingMutations: SessionActivityTimingMutation[] = [];
+  for (const sessionId of candidates) {
+    if (activeSessionIds.has(sessionId) || hasRunningBackgroundWork(sessionId, activeSessionIds)) continue;
     timingMutations.push({ type: 'observe', sessionId, phase: 'settled' });
   }
   applySessionActivityTimingMutations(timingMutations);
 };
+
+useWorkflowActivityStore.subscribe((state, previous) => {
+  if (state.runningSessionIds === previous.runningSessionIds) return;
+  settleSessionsWithoutBackgroundWork(previous.runningSessionIds, (sessionId) => state.runningSessionIds.has(sessionId));
+});
 
 useBackgroundShellsStore.subscribe((state, previous) => {
   if (state.sessionIds === previous.sessionIds) return;
@@ -314,7 +556,7 @@ export const applyGlobalSessionStatusEvents = (directory: string, payloads: read
     notifyTransition(sessionId);
     orderingMutations.push({ type: 'observe', sessionId, phase: 'settled' });
     settledIds.push(sessionId);
-    if (!hasBackgroundWork(sessionId, currentActiveIds())) {
+    if (!hasRunningBackgroundWork(sessionId, currentActiveIds())) {
       timingMutations.push({ type: 'observe', sessionId, phase: 'settled' });
     } else {
       timingMutations.push({ type: 'hold', sessionId });
@@ -347,6 +589,11 @@ export const applyGlobalSessionStatusEvents = (directory: string, payloads: read
       if (sessionID) {
         observe(sessionID, payload.type === 'session.error' ? 'failed' : 'completed');
         settle(sessionID);
+        if (payload.type === 'session.error') {
+          for (const id of collectSessionAndAncestorIds(sessionID)) {
+            orderingMutations.push({ type: 'promote', sessionId: id });
+          }
+        }
       }
       continue;
     }
@@ -370,7 +617,7 @@ export const applyGlobalSessionStatusEvents = (directory: string, payloads: read
   const finalActiveIds = currentActiveIds();
   for (const settledId of settledIds) {
     forEachAncestorId(settledId, (ancestorId) => {
-      if (finalActiveIds.has(ancestorId) || hasBackgroundWork(ancestorId, finalActiveIds)) return;
+      if (finalActiveIds.has(ancestorId) || hasRunningBackgroundWork(ancestorId, finalActiveIds)) return;
       timingMutations.push({ type: 'observe', sessionId: ancestorId, phase: 'settled' });
     });
   }
@@ -409,7 +656,7 @@ export const applyGlobalSessionStatusSnapshot = (
     if (normalizeStatusType(status.type) !== 'idle') activeSessionIds.add(sessionId);
   }
   reconcileSessionActivitySnapshot(activeSessionIds, known);
-  const turnSessionIds = withBackgroundWork(activeSessionIds);
+  const turnSessionIds = withRunningBackgroundWork(activeSessionIds);
   const heldSessionIds = new Set<string>();
   for (const sessionId of turnSessionIds) {
     if (!activeSessionIds.has(sessionId)) heldSessionIds.add(sessionId);

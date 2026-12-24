@@ -7,6 +7,7 @@ import type { UseDictationResult } from '@/hooks/useDictation';
 interface FieldRecordingTarget {
     fieldKey: string;
     panelKey: string;
+    showFailureToast?: boolean;
     insert: (text: string) => void | Promise<void>;
 }
 
@@ -15,6 +16,15 @@ export type FieldRecordingView = Pick<UseDictationResult, 'status' | 'duration' 
 export type FieldRecordingActions = Pick<UseDictationResult,
     'startDictation' | 'confirmDictation' | 'cancelDictation' | 'retryFailedDictation'
     | 'acceptPartialTranscript' | 'discardFailedDictation' | 'subscribeLevel'>;
+
+export interface DictationStatusActions {
+    finish: () => void;
+    cancel: () => void;
+    retry: () => void;
+    discard: () => void;
+    acceptPartial: () => void;
+    subscribeLevel: FieldRecordingActions['subscribeLevel'];
+}
 
 export interface FieldRecording extends FieldRecordingTarget {
     id: number;

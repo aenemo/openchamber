@@ -8,6 +8,7 @@ import { useUIStore } from '@/stores/useUIStore';
 import { I18nProvider } from '@/lib/i18n';
 import { SyncProvider } from '@/sync/sync-context';
 import { getSyncChildStores } from '@/sync/sync-refs';
+import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
 import { getSyncPerformanceDiagnostics, resetSyncPerformanceDiagnostics, setSyncPerformanceDiagnosticsEnabled } from '@/sync/performance-diagnostics';
 let WorkStatusTelemetrySection: typeof import('./WorkStatusTelemetrySection').WorkStatusTelemetrySection;
 
@@ -82,6 +83,7 @@ describe('mounted turn telemetry with live sync stores', () => {
 
   beforeEach(async () => {
     dom = installDom();
+    useGlobalSessionsStore.getState().applySnapshot([], []);
     ({ WorkStatusTelemetrySection } = await import('./WorkStatusTelemetrySection'));
     root = createRoot(dom.container);
     tokenReads = 0;
@@ -95,6 +97,7 @@ describe('mounted turn telemetry with live sync stores', () => {
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    useGlobalSessionsStore.getState().applySnapshot([], []);
     setSyncPerformanceDiagnosticsEnabled(false);
     dom.restore();
   });
@@ -106,14 +109,24 @@ describe('mounted turn telemetry with live sync stores', () => {
     expect(dom.container.textContent).toContain('~6 tok/s');
     expect(dom.container.textContent).toContain('Elapsed6.0s');
     expect(dom.container.textContent).toContain('100 ↑ · 30 ↓');
-    const heading = dom.container.querySelector('button');
+    const heading = dom.container.querySelector('[data-work-status-heading]');
     if (!heading) throw new Error('Expected section heading');
     // No response speed without text parts; elapsed time and cost still show.
     expect(heading.textContent).toBe('Turn stats6.0s · $0.01');
-    expect(heading.querySelectorAll('svg').length).toBe(2);
-    expect(dom.container.querySelectorAll('svg').length).toBe(2);
+    // The heading carries only its fold chevron; metric rows carry no icons.
+    expect(heading.querySelectorAll('svg').length).toBe(1);
+    expect(dom.container.querySelectorAll('svg').length).toBe(1);
     expect(tokenReads > 0).toBe(true);
     expect(messageRequests).toBe(0);
+  });
+
+  test('archived sessions still show completed turn stats when status is invalidated', async () => {
+    await act(async () => {
+      useGlobalSessionsStore.getState().applySnapshot([], [{ ...session, time: { ...session.time, archived: 123 } }]);
+      store().setState({ session: [], sessionStatusReady: false, sessionStatusInvalidated: { [sessionId]: true } });
+    });
+    expect(dom.container.textContent).toContain('~6 tok/s');
+    expect(dom.container.textContent).toContain('100 ↑ · 30 ↓');
   });
 
   test('a pre-archive snapshot cannot enable turn stats after status invalidation', async () => {
@@ -137,14 +150,15 @@ describe('mounted turn telemetry with live sync stores', () => {
       ] } });
     });
     await render();
-    const heading = () => dom.container.querySelector('button');
-    expect(heading()?.getAttribute('aria-expanded')).toBe('false');
+    const toggle = () => dom.container.querySelector('button');
+    const heading = () => dom.container.querySelector('[data-work-status-heading]');
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
     expect(heading()?.textContent).toBe('Turn stats6.0s · $0.01');
     expect(dom.container.textContent).not.toContain('Whole turn');
-    await act(async () => heading()?.click());
+    await act(async () => toggle()?.click());
     await render(false);
     await render();
-    expect(heading()?.getAttribute('aria-expanded')).toBe('true');
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('true');
     expect(dom.container.textContent).toContain('Whole turn');
   });
 
@@ -157,10 +171,10 @@ describe('mounted turn telemetry with live sync stores', () => {
       ] } });
     });
     await render();
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats');
     await act(async () => store().setState({ sessionStatusReady: true }));
     expect(dom.container.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
     expect(dom.container.textContent).not.toContain('Response');
     expect(dom.container.textContent).not.toContain('Whole turn');
     expect(messageRequests).toBe(0);
@@ -182,10 +196,10 @@ describe('mounted turn telemetry with live sync stores', () => {
       ] },
     }));
     expect(tokenReads).toBe(0);
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats');
     await act(async () => store().setState({ session_status: { [sessionId]: { type: 'idle' } } }));
     expect(dom.container.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
     expect(dom.container.textContent).not.toContain('Whole turn');
     expect(messageRequests).toBe(0);
   });
@@ -200,7 +214,7 @@ describe('mounted turn telemetry with live sync stores', () => {
     await render(false);
     await render();
     expect(dom.container.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
     expect(dom.container.textContent).not.toContain('Whole turn');
     const reopen = dom.container.querySelector('button');
     if (!reopen) throw new Error('Expected reopen button');
@@ -251,7 +265,7 @@ describe('mounted turn telemetry with live sync stores', () => {
       }));
       for (let reopen = 0; reopen < 2; reopen += 1) {
         await render();
-        expect(dom.container.querySelector('button')?.textContent).toBe('Turn statsPrevious turn · 6.0s · $0.01');
+        expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn statsPrevious turn · 6.0s · $0.01');
         expect(dom.container.textContent).toContain('Elapsed6.0s');
         tokenReads = 0;
         resetSyncPerformanceDiagnostics();
@@ -286,7 +300,7 @@ describe('mounted turn telemetry with live sync stores', () => {
   test('a new prompt keeps the finished turn on screen, labelled as the previous turn, until its reply completes', async () => {
     const reply = { id: 'text', type: 'text', sessionID: sessionId, messageID: assistant.id, text: 'Final reply', time: { start: 3000, end: 5000 } } as const;
     await act(async () => store().setState({ session_status: { [sessionId]: { type: 'idle' } }, message: { [sessionId]: [user, freeAssistant] }, part: { [assistant.id]: [reply] } }));
-    const heading = () => dom.container.querySelector('button')?.textContent;
+    const heading = () => dom.container.querySelector('[data-work-status-heading]')?.textContent;
     expect(heading()).toBe('Turn stats~10 tok/s · 6.0s');
     // The prompt lands while the session still reports idle.
     const prompt: UserMessage = { id: 'user-2', sessionID: sessionId, role: 'user', time: { created: 8000 } };
@@ -313,21 +327,21 @@ describe('mounted turn telemetry with live sync stores', () => {
         { id: 'text', type: 'text', sessionID: sessionId, messageID: assistant.id, text: 'Final reply', time: { start: 3000, end: 5000 } },
       ] } });
     });
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
     await act(async () => store().setState({ part: { [assistant.id]: [
       { id: 'text', type: 'text', sessionID: sessionId, messageID: assistant.id, text: 'Final reply', time: { start: 3000, end: 4000 } },
     ] } }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
     await act(async () => store().setState({ session: [{ ...session, revert: { messageID: user.id } }] }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats');
     await act(async () => store().setState({ session: [session] }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
     await render(true, '/another-repo');
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats');
     await render();
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~20 tok/s · 6.0s');
     await act(async () => store().setState({ message: {} }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats');
     expect(messageRequests).toBe(0);
   });
 
@@ -372,11 +386,11 @@ describe('mounted turn telemetry with live sync stores', () => {
     await act(async () => store().setState({ sessionStatusReady: true, message: { [sessionId]: [user, freeAssistant] }, part: { [assistant.id]: [
       { id: 'text', type: 'text', sessionID: sessionId, messageID: assistant.id, text: 'Final reply', time: { start: 3000, end: 5000 } },
     ] } }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats~10 tok/s · 6.0s');
     expect(dom.container.textContent).toContain('Response~10 tok/s');
     expect(dom.container.textContent).toContain('Whole turn~6 tok/s');
     await act(async () => store().setState({ part: { [assistant.id]: [] } }));
-    expect(dom.container.querySelector('button')?.textContent).toBe('Turn stats6.0s');
+    expect(dom.container.querySelector('[data-work-status-heading]')?.textContent).toBe('Turn stats6.0s');
     expect(dom.container.textContent).not.toContain('Response');
     expect(dom.container.textContent).toContain('Whole turn~6 tok/s');
   });
@@ -388,7 +402,7 @@ describe('mounted turn telemetry with live sync stores', () => {
         { id: 'text', type: 'text', sessionID: sessionId, messageID: assistant.id, text: 'Final reply', time: { start: 3000, end: 5000 } },
       ] } });
     });
-    const heading = () => dom.container.querySelector('button')?.textContent;
+    const heading = () => dom.container.querySelector('[data-work-status-heading]')?.textContent;
     expect(heading()).toBe('Turn stats6.0s · $0.01');
     await act(async () => store().setState({ message: { [sessionId]: [user, freeAssistant] } }));
     expect(heading()).toBe('Turn stats~10 tok/s · 6.0s');
