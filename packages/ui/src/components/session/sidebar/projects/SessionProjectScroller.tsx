@@ -48,7 +48,9 @@ import { useSidebarPages } from '../pages/useSidebarPages';
 import { SidebarPageRow } from '../pages/SidebarPageRow';
 import { isPinnedZoneRowKey, resolveSessionSidebarStickyHeader, type SessionSidebarRow, type SessionSidebarRowModel } from '../sessionSidebarRowModel';
 import { SortableProjectItem } from './sortableItems';
+import { DroppableMeasurementRefresh } from './DroppableMeasurementRefresh';
 import { ProjectMoveConfirmDialog } from './ProjectMoveConfirmDialog';
+import type { FreshDroppableCollisionResolver } from '@/hooks/useFreshDroppableCollisionResolver';
 import { requestAddProjectToFolder, useProjectMoveWithConfirm } from '@/lib/projectFolders/projectFolderMove';
 import { ProjectCaptionSortMenu } from './projectCaptionSortMenu';
 import { ProjectFolderHeader } from './ProjectFolderHeader';
@@ -187,6 +189,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
   const [scrollElement, setScrollElement] = React.useState<HTMLElement | null>(null);
   const blockDrag = useSidebarBlockDragStore((state) => state.kind);
   const [dragSource, setDragCopy] = React.useState<Element | null>(null);
+  const freshCollisionResolverRef = React.useRef<FreshDroppableCollisionResolver | null>(null);
   const heldRowRef = React.useRef<SessionSidebarHeldRow | null>(null);
   const foldFrameRef = React.useRef<number | null>(null);
   React.useEffect(() => () => {
@@ -654,11 +657,17 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
     setSidebarBlockDrag(null);
   };
   const handleDragEnd = (event: DragEndEvent): void => {
-    const { active, over } = event;
+    const { active } = event;
+    const activeData = readDragData(active);
+    let over = event.over;
+    if (activeData.type === 'project' || activeData.type === 'section') {
+      const collisionRect = active.rect.current.translated ?? active.rect.current.initial;
+      const resolveFreshOver = freshCollisionResolverRef.current;
+      if (collisionRect && resolveFreshOver) over = resolveFreshOver(active, collisionRect);
+    }
     const moved = over !== null && over.id !== active.id;
     endBlockDrag(active, moved ? active.rect.current.translated?.top : active.rect.current.initial?.top);
     if (!over) return;
-    const activeData = readDragData(active);
     // SAFETY: folder payloads are created by the sidebar's droppable folder rows.
     const overData = over.data.current as { type?: string; folderId?: string; scopeKey?: string; sectionId?: string } | undefined;
     if (activeData.type === 'session' && activeData.sessionId && overData?.type === 'folder' && overData.folderId && overData.scopeKey) {
@@ -748,6 +757,7 @@ function SessionProjectScrollerComponent({ model, view, actions }: SessionProjec
           <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
             <SessionSidebarRows model={model.rowModel} scrollElement={scrollElement} pinnedRowIndexes={pinnedRowIndexes} renderRow={renderRow} onFirstVisibleIndexChange={handleFirstVisibleIndexChange} getStickyHeaderHeight={getPinnedZoneHeaderHeight} heldRowRef={heldRowRef} projectDivider={!view.isVSCode} />
           </SortableContext>
+          <DroppableMeasurementRefresh revision={blockDrag} collisionDetection={sessionFolderCollision} resolverRef={freshCollisionResolverRef} />
           <DragOverlay dropAnimation={null}>{dragSource ? <RowDragPreview copy={dragSource} /> : null}</DragOverlay>
         </DndContext>
         </SessionFolderOwnersProvider>

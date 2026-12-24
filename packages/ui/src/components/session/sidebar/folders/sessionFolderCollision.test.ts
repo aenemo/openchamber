@@ -1,15 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import type { Active, ClientRect, DroppableContainer } from '@dnd-kit/core';
-import { sessionFolderCollision } from './sessionFolderCollision';
+import { freshDroppableCollision, sessionFolderCollision } from './sessionFolderCollision';
 
 const rect = (top: number): ClientRect => ({ top, bottom: top + 28, left: 0, right: 240, width: 240, height: 28 });
 
-const container = (id: string, type: string, sortGroup?: string): DroppableContainer => ({
+const container = (id: string, type: string, sortGroup?: string, node: HTMLElement | null = null): DroppableContainer => ({
   id,
   key: id,
   data: { current: { type, sortGroup } },
   disabled: false,
-  node: { current: null },
+  node: { current: node },
   rect: { current: null },
 });
 
@@ -70,5 +70,25 @@ describe('sessionFolderCollision', () => {
     expect(hit('project', 'projects')).toEqual(['far-project']);
     expect(hit('project', 'section:clients')).toEqual(['group-project']);
     expect(hit('section', 'sections')).toEqual(['caption']);
+  });
+
+  test('a fresh collision measures current nodes instead of cached rects', () => {
+    // SAFETY: fresh collision passes nodes only to the supplied measure callback.
+    const nodeA = {} as HTMLElement;
+    // SAFETY: fresh collision passes nodes only to the supplied measure callback.
+    const nodeB = {} as HTMLElement;
+    const rects = new Map<HTMLElement, ClientRect>([[nodeA, rect(0)], [nodeB, rect(40)]]);
+    const hit = freshDroppableCollision({
+      active: active('project', 'projects'),
+      collisionRect: rect(45),
+      collisionDetection: sessionFolderCollision,
+      droppableContainers: [
+        container('folder-a', 'folder', 'projects', nodeA),
+        container('folder-b', 'folder', 'projects', nodeB),
+      ],
+      measure: (node) => rects.get(node) ?? rect(999),
+    });
+    expect(hit?.id).toBe('folder-b');
+    expect(hit?.data.current).toMatchObject({ type: 'folder', sortGroup: 'projects' });
   });
 });

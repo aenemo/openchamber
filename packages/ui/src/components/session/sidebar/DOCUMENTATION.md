@@ -1704,8 +1704,14 @@ though, and a header sorted among its siblings left its rows behind, so the
 other headers slid over them. The maintainer chose (2026-10-31) to fold the
 list while a project or a section is held (`list/blockDrag.ts`): every project,
 and for a section every section too, shows its header only, so the headers
-slide past each other as single rows do, and the rows return on drop. A drop
-line over a still list was the alternative: steadier, but nothing makes room.
+slide past each other as single rows do, and the rows return on drop. Folding
+moves the headers below without resizing them, so dnd-kit's stored droppable
+rects still point at the unfolded rows; `DroppableMeasurementRefresh` asks for
+a fresh measurement on the next frame after the fold commits, and a drop that
+arrives before that frame resolves its target from fresh DOM rects
+(`freshDroppableCollision`), so a project dropped on a folder that slid up
+lands on the header under the pointer. A drop line over a still list was the
+alternative: steadier, but nothing makes room.
 The fold waits until the drag has measured where the header was picked up, or
 the copy would start from the folded place; the held header stays where it is
 on screen as the list folds, and where it was let go as the list opens
