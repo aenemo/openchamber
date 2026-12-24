@@ -736,18 +736,192 @@ describe('fs rename', () => {
 
   it('does not release directory locations for a file rename', async () => {
     const releaseDirectoryLocations = vi.fn(async () => {});
+    const directorySessionRelocation = { plan: vi.fn(), apply: vi.fn(), restore: vi.fn() };
     const fsPromises = {
       lstat: freeDestinationStats(),
       rename: vi.fn(async () => undefined),
     };
     const res = createMockResponse();
-    await registerRename(fsPromises, { releaseDirectoryLocations })(
+    await registerRename(fsPromises, { releaseDirectoryLocations, directorySessionRelocation })(
       { body: { oldPath: '/repo/a.txt', newPath: '/repo/b.txt' } },
       res,
     );
 
     expect(res.body).toEqual({ success: true, path: '/repo/b.txt' });
     expect(releaseDirectoryLocations).not.toHaveBeenCalled();
+    expect(directorySessionRelocation.plan).not.toHaveBeenCalled();
+  });
+
+  it('plans and moves sessions inside a directory after the folder is renamed', async () => {
+    const calls = [];
+    const directorySessionRelocation = {
+      plan: vi.fn(async ({ oldPath, newPath }) => {
+        calls.push(['plan', oldPath, newPath]);
+        return [{ id: 'ses_1', from: '/repo/src', to: '/repo/dst' }];
+      }),
+      apply: vi.fn(async (moves) => {
+        calls.push(['apply', moves.map((entry) => entry.id)]);
+        return { status: 'ok', moved: [...moves] };
+      }),
+      restore: vi.fn(async () => ({ status: 'ok', failed: [] })),
+    };
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async (from, to) => { calls.push(['rename', from, to]); }),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { directorySessionRelocation })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.body).toEqual({ success: true, path: '/repo/dst' });
+    expect(calls).toEqual([
+      ['plan', '/repo/src', '/repo/dst'],
+      ['rename', '/repo/src', '/repo/dst'],
+      ['apply', ['ses_1']],
+    ]);
+    expect(directorySessionRelocation.restore).not.toHaveBeenCalled();
+  });
+
+  it('restores the folder before restoring moved sessions when a session move fails', async () => {
+    const calls = [];
+    const directorySessionRelocation = {
+      plan: vi.fn(async () => {
+        calls.push('plan');
+        return [
+          { id: 'ses_1', from: '/repo/src/a', to: '/repo/dst/a' },
+          { id: 'ses_2', from: '/repo/src/b', to: '/repo/dst/b' },
+        ];
+      }),
+      apply: vi.fn(async (moves) => {
+        calls.push('apply');
+        return { status: 'failed', moved: [moves[0]], failed: moves[1], error: new Error('session busy') };
+      }),
+      restore: vi.fn(async (moves, uncertain) => {
+        calls.push(`restore:${moves.map((entry) => entry.id).join(',')}:${uncertain?.id ?? ''}`);
+        return { status: 'ok', failed: [] };
+      }),
+    };
+    const releaseDirectoryLocations = vi.fn(async (directory) => { calls.push(`release:${directory}`); });
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async (from, to) => { calls.push(`rename:${from}->${to}`); }),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { directorySessionRelocation, releaseDirectoryLocations })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: 'Failed to move project sessions: session busy' });
+    expect(calls).toEqual([
+      'plan',
+      'release:/repo/src',
+      'rename:/repo/src->/repo/dst',
+      'apply',
+      'release:/repo/dst',
+      'rename:/repo/dst->/repo/src',
+      'restore:ses_1:ses_2',
+    ]);
+  });
+
+  it('releases destination locations again and retries when restoring the folder stays busy', async () => {
+    const releaseDirectoryLocations = vi.fn(async () => {});
+    const directorySessionRelocation = {
+      plan: vi.fn(async () => [{ id: 'ses_1', from: '/repo/src', to: '/repo/dst' }]),
+      apply: vi.fn(async (moves) => ({
+        status: 'failed', moved: [moves[0]], failed: null, error: new Error('session busy'),
+      })),
+      restore: vi.fn(async () => ({ status: 'ok', failed: [] })),
+    };
+    let rollbackAttempts = 0;
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async (from) => {
+        if (from === '/repo/src') return;
+        rollbackAttempts += 1;
+        if (rollbackAttempts <= 5) throw busy();
+      }),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { directorySessionRelocation, releaseDirectoryLocations })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: 'Failed to move project sessions: session busy' });
+    expect(releaseDirectoryLocations.mock.calls.map(([directory]) => directory)).toEqual([
+      '/repo/src',
+      '/repo/dst',
+      '/repo/dst',
+    ]);
+    expect(fsPromises.rename).toHaveBeenCalledTimes(7);
+    expect(directorySessionRelocation.restore).toHaveBeenCalledWith(
+      [{ id: 'ses_1', from: '/repo/src', to: '/repo/dst' }],
+      null,
+    );
+  });
+
+  it('reports sessions that could not be restored after restoring the folder', async () => {
+    const directorySessionRelocation = {
+      plan: vi.fn(async () => [{ id: 'ses_1', from: '/repo/src', to: '/repo/dst' }]),
+      apply: vi.fn(async (moves) => ({
+        status: 'failed', moved: [moves[0]], failed: null, error: new Error('move refused'),
+      })),
+      restore: vi.fn(async (moves) => ({ status: 'failed', failed: [...moves], error: new Error('restore refused') })),
+    };
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async () => undefined),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { directorySessionRelocation })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body.error).toContain('the folder was restored but 1 session(s) could not be restored to it');
+    expect(fsPromises.rename).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves the folder in place when reading sessions for a directory move fails', async () => {
+    const directorySessionRelocation = {
+      plan: vi.fn(async () => { throw new Error('listing unavailable'); }),
+      apply: vi.fn(),
+      restore: vi.fn(),
+    };
+    const fsPromises = {
+      lstat: vi.fn(async (targetPath) => {
+        if (targetPath === '/repo/src') return { dev: 1, ino: 10, isDirectory: () => true };
+        throw missing();
+      }),
+      rename: vi.fn(async () => undefined),
+    };
+    const res = createMockResponse();
+    await registerRename(fsPromises, { directorySessionRelocation })(
+      { body: { oldPath: '/repo/src', newPath: '/repo/dst' } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body).toEqual({ error: 'listing unavailable' });
+    expect(fsPromises.rename).not.toHaveBeenCalled();
   });
 
   it('renames when the destination is free', async () => {

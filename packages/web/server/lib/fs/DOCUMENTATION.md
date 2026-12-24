@@ -5,7 +5,7 @@ Own filesystem API behavior for the web server runtime, including workspace-boun
 
 ## Entrypoints and structure
 - `packages/web/server/lib/fs/routes.ts`: route registration and runtime-owned state for `/api/fs/*` endpoints.
-- `register-routes.ts` composes the feature runtime's fs registration with the OpenCode location disposer that directory moves evict.
+- `register-routes.ts` composes the feature runtime's fs registration with the OpenCode location disposer that directory moves evict and the directory session relocator that carries sessions with the folder.
 - `packages/web/server/lib/fs/search.ts`: fuzzy filesystem search for workspace supplements and project icon discovery.
 - `canonical-path.ts` resolves existing path aliases and missing descendants without creating folders. Filesystem authorization and chat-directory cleanup share it so a missing child cannot hide its existing ancestor's identity. Permission, symlink-loop and non-directory failures propagate.
 - `packages/web/server/lib/fs/content-search.ts`: find in files, run by ripgrep (`GET /api/fs/find-in-files`).
@@ -49,7 +49,19 @@ The interval reopens the watcher before checking, so Linux/Windows folder deleti
       a still-busy move evicts them once more and retries. A rename that stays
       locked returns `409` with `reason: 'busy'` on a Windows
       `EBUSY`/`EPERM`/`EACCES` lock, with delays of 100/200/400/800ms and
-      five attempts per pass.
+      five attempts per pass. Before the rename, every OpenCode session under
+      the moved directory (active, archived, child and nested) is planned for
+      the matching path under the destination; after the rename those
+      sessions move with `session.move`, so chats created under the old path
+      follow the folder. Sessions in a nested directory that no longer exists
+      are left in place so they cannot block the folder move. OpenCode
+      requires the target directory to exist: on a session move failure the
+      folder is restored first (releasing destination locations and retrying
+      a busy rollback rename like the forward pass), then the already moved
+      sessions and an uncertain failed move are restored. If a session
+      restore fails, the error reports how many sessions could not be
+      restored to the folder. A failed session read or nested-directory check
+      leaves the folder untouched.
      - `POST /api/fs/reveal`
      - `POST /api/fs/clone`
      - `POST /api/fs/exec`

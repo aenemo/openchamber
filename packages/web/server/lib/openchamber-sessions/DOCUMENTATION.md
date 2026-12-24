@@ -2,7 +2,7 @@
 
 ## Ownership
 
-This module owns server-side session creation, dispatch, forking, archive and metadata persistence, linked-item operations, task naming, and moves into worktrees. The control service consumes these operations. The UI owns its direct OpenCode fork repairs and linked-item display shapes; Git owns worktree creation, bootstrap, and removal. Server operations preserve the same selection, project-folder, archive-restore, and naming contracts as their UI counterparts.
+This module owns server-side session creation, dispatch, forking, archive and metadata persistence, linked-item operations, task naming, directory session relocation and moves into worktrees. The control service consumes these operations. The UI owns its direct OpenCode fork repairs and linked-item display shapes; Git owns worktree creation, bootstrap, and removal. Server operations preserve the same selection, project-folder, archive-restore, and naming contracts as their UI counterparts.
 
 ## Invariants
 
@@ -42,7 +42,15 @@ This module owns server-side session creation, dispatch, forking, archive and me
 - Turn durations use OpenCode event timestamps and retain the first busy event through repeated busy steps. Only fully observed top-level turns are recorded, with subsession activity represented by the parent. Restart or event-stream reconnect discards starts because an end may have been missed; `endedAt` matches OpenCode's idle timestamp so readers can identify the turn.
 - Archive rollback reads occupied entries and archived-tree traversal reads a nonempty parent queue. Their occupancy checks expose invariant failures without asserting away missing values.
 
+- `directory-relocation.ts` plans and moves every OpenCode session whose directory lies at or under a project folder that moved on disk. It lists every page, including archived, child and nested sessions, maps relative paths under the old root to the new root, and skips nested session directories that no longer exist so stale sessions cannot block the folder move.
+- A directory move plans its session moves before renaming the folder and applies them after the folder is renamed. If a session move fails, the folder is renamed back before the already moved sessions are restored, because OpenCode rejects a `session.move` whose destination directory does not exist. The failed entry is treated as uncertain: after the folder is restored its current location is read and it is moved back when it had landed at the new path. A session restore failure names how many sessions could not be restored to the restored folder.
+- Directory session relocation leaves sessions outside the moved root and sessions already pointing at the mapped destination untouched. A failed session list read or nested-directory check fails the rename without touching the folder; only a missing directory marks a nested session as stale.
+
 ## Decisions
+
+### Why directory session relocation lists before rename and restores the folder before moving sessions back
+
+OpenCode's `session.move` rejects a directory that does not exist, and its session list is the only view that includes archived and child sessions across every location. Planning before the rename lets a list failure leave the folder untouched and discovers every session that must follow the folder; nested directories that are already gone are skipped because they cannot be moved to a matching target. When one move fails after the folder exists at its new path, the old path is gone, so rolling sessions back first would always fail; the folder is restored first and the moved sessions follow. A failed move request can still have landed on the server side (for example after a timeout), so the failed entry's current location is read before moving it back. The alternative of moving sessions before the folder would fail for the same target-existence rule, and silently leaving old sessions pointed at a missing path is the bug this repair removes.
 
 ### Why a server-side unread baseline and not marking all old turns unread
 

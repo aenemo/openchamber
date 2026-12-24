@@ -21,6 +21,7 @@ import type { FileHandle } from 'node:fs/promises';
 import type { Application, Request, Response } from '../shared/http-contracts.js';
 import type { EnvironmentRuntime } from '../environment/runtime.js';
 import type { createNetworkOperations } from '../git/network-operations.js';
+import type { DirectorySessionRelocation } from '../openchamber-sessions/directory-relocation.js';
 
 interface FsBody {
   path?: unknown;
@@ -81,6 +82,7 @@ export interface FsRouteDependencies {
   environmentRuntime?: EnvironmentRuntime | null;
   projectRealpath?: (value: string) => Promise<string>;
   releaseDirectoryLocations?: ((directory: string) => Promise<void>) | undefined;
+  directorySessionRelocation?: DirectorySessionRelocation | undefined;
 }
 
 interface WorkspacePathOptions {
@@ -701,6 +703,7 @@ export const registerFsRoutes = (app: Application, dependencies: FsRouteDependen
     environmentRuntime = null,
     projectRealpath = fsPromises.realpath.bind(fsPromises),
     releaseDirectoryLocations,
+    directorySessionRelocation,
   } = dependencies;
   const chatsRoot = managedChatsRoot && managedChatsRoot.trim()
     ? path.resolve(managedChatsRoot.trim())
@@ -1773,6 +1776,7 @@ export const registerFsRoutes = (app: Application, dependencies: FsRouteDependen
     normalizeDirectoryPath,
     resolveProjectDirectory,
     releaseDirectoryLocations,
+    directorySessionRelocation,
     managedRoots,
     chatsRoots,
   }));
